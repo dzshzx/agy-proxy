@@ -1,0 +1,744 @@
+package proxy_test
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dzshzx/agy-proxy/internal/proxy"
+)
+
+func startTestProxy(t *testing.T, modify func(*proxy.Config), upstreamURL string) *proxy.Server {
+	t.Helper()
+	cfg := proxy.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	if upstreamURL != "" {
+		u, err := proxy.ParseUpstreamURL(upstreamURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.UpstreamURL = u
+	}
+	cfg.UpstreamProxyURL = nil
+	if modify != nil {
+		modify(&cfg)
+	}
+	srv, err := proxy.Start(cfg, nil)
+	if err != nil {
+		t.Fatalf("proxy.Start: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestStreamingAndShortGzipCompression(t *testing.T) {
+	var gotEnc, gotPath, gotQuery, gotAuth string
+	var gotContentLen int64
+	var gotDecoded []byte
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEnc = r.Header.Get("Content-Encoding")
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		gotAuth = r.Header.Get("Authorization")
+		gotContentLen = r.ContentLength
+
+		reader := io.Reader(r.Body)
+		if gotEnc == "gzip" {
+			gr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				http.Error(w, "bad gzip: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			defer gr.Close()
+			reader = gr
+		}
+		var err error
+		gotDecoded, err = io.ReadAll(reader)
+		if err != nil {
+			http.Error(w, "read err", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("X-Upstream-Reply", "ok")
+		_, _ = w.Write([]byte("DONE"))
+	}))
+	defer upstream.Close()
+
+	srv := startTestProxy(t, nil, upstream.URL)
+
+	t.Run("MediumBody_ExactContentLengthCompressed", func(t *testing.T) {
+		payload := strings.Repeat(`{"role":"user","parts":[{"text":"hello world "}]}`, 120) // ~6 KiB (<= 32 KiB probe)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL()+"/v1internal:streamGenerateContent?alt=sse", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer test-token")
+		req.Header.Set("Expect", "100-continue")
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK || string(body) != "DONE" {
+			t.Fatalf("status=%d body=%q", resp.StatusCode, string(body))
+		}
+		if gotEnc != "gzip" {
+			t.Fatalf("expected Content-Encoding=gzip, got %q", gotEnc)
+		}
+		if gotContentLen <= 0 || gotContentLen >= int64(len(payload)) {
+			t.Fatalf("expected exact compressed ContentLength in (0, %d), got %d", len(payload), gotContentLen)
+		}
+		if string(gotDecoded) != payload {
+			t.Fatalf("decoded length=%d want=%d", len(gotDecoded), len(payload))
+		}
+		if gotPath != "/v1internal:streamGenerateContent" || gotQuery != "alt=sse" || gotAuth != "Bearer test-token" {
+			t.Fatalf("metadata mismatch: path=%q query=%q auth=%q", gotPath, gotQuery, gotAuth)
+		}
+	})
+
+	t.Run("LargeBody_TrueStreamingChunkedGzip", func(t *testing.T) {
+		// > 32 KiB triggers constant-memory streaming (ContentLength = -1 -> chunked / H2 DATA frames).
+		payload := strings.Repeat(`{"role":"model","parts":[{"text":"streaming chunk data block "}]}`, 4000) // ~260 KiB
+		req, _ := http.NewRequest(http.MethodPost, srv.URL()+"/v1internal:streamGenerateContent?alt=sse", strings.NewReader(payload))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d", resp.StatusCode)
+		}
+		if gotEnc != "gzip" {
+			t.Fatalf("expected Content-Encoding=gzip, got %q", gotEnc)
+		}
+		if gotContentLen != -1 {
+			t.Fatalf("expected streaming ContentLength=-1, got %d", gotContentLen)
+		}
+		if string(gotDecoded) != payload {
+			t.Fatalf("decoded mismatch: len=%d want=%d", len(gotDecoded), len(payload))
+		}
+	})
+
+	t.Run("SmallAndHighEntropyAndPreEncodedPassthrough", func(t *testing.T) {
+		// 1. Small body (< 1024 B)
+		small := `{"ping":true}`
+		resp, err := http.Post(srv.URL()+"/v1internal:loadCodeAssist", "application/json", strings.NewReader(small))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if gotEnc != "" || string(gotDecoded) != small {
+			t.Fatalf("small body should not be compressed: enc=%q", gotEnc)
+		}
+
+		// 2. High-entropy incompressible short body (<= 32 KiB)
+		randomBytes := make([]byte, 8192)
+		_, _ = rand.Read(randomBytes)
+		resp, err = http.Post(srv.URL()+"/v1internal:raw", "application/octet-stream", bytes.NewReader(randomBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if gotEnc != "" || !bytes.Equal(gotDecoded, randomBytes) {
+			t.Fatalf("incompressible short body should bypass gzip: enc=%q", gotEnc)
+		}
+
+		// 3. Pre-encoded body (e.g. Content-Encoding: br)
+		preReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/v1internal:pre", strings.NewReader(strings.Repeat("x", 4096)))
+		preReq.Header.Set("Content-Encoding", "br")
+		resp, err = http.DefaultClient.Do(preReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if gotEnc != "br" {
+			t.Fatalf("expected pre-encoded br untouched, got %q", gotEnc)
+		}
+	})
+
+	st := srv.Stats()
+	if st.RequestsCompressed < 2 || st.SavedGzipBytes == 0 {
+		t.Fatalf("expected positive compression stats, got %+v", st)
+	}
+}
+
+func TestSSEImmediateFlushAndClientCancelPropagation(t *testing.T) {
+	chunk1Sent := make(chan struct{})
+	releaseChunk2 := make(chan struct{})
+	upstreamCanceled := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: first-token\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		close(chunk1Sent)
+
+		select {
+		case <-releaseChunk2:
+			_, _ = w.Write([]byte("data: second-token\n\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+		case <-r.Context().Done():
+			close(upstreamCanceled)
+		}
+	}))
+	defer upstream.Close()
+
+	srv := startTestProxy(t, nil, upstream.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL()+"/v1internal:streamGenerateContent?alt=sse",
+		strings.NewReader(strings.Repeat("a", 2048)))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	<-chunk1Sent
+	br := bufio.NewReader(resp.Body)
+	line, err := br.ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "data: first-token" {
+		t.Fatalf("SSE chunk 1 did not flush immediately: line=%q err=%v", line, err)
+	}
+
+	// Cancel downstream client mid-stream and ensure upstream request context cancels promptly.
+	cancel()
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(3 * time.Second):
+		close(releaseChunk2)
+		t.Fatal("upstream SSE context was not canceled after client disconnect")
+	}
+}
+
+func TestHTTP415RemembersUnsupportedPath(t *testing.T) {
+	var seenEncodings []string
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		enc := r.Header.Get("Content-Encoding")
+		mu.Lock()
+		seenEncodings = append(seenEncodings, enc)
+		mu.Unlock()
+		_, _ = io.ReadAll(r.Body)
+		if enc == "gzip" {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	srv := startTestProxy(t, nil, upstream.URL)
+	body := strings.Repeat("test-payload-", 300)
+
+	resp1, err := http.Post(srv.URL()+"/v1internal:legacyNoGzip", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("first call status=%d", resp1.StatusCode)
+	}
+
+	resp2, err := http.Post(srv.URL()+"/v1internal:legacyNoGzip", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second call should bypass gzip and succeed, got %d", resp2.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenEncodings) != 2 || seenEncodings[0] != "gzip" || seenEncodings[1] != "" {
+		t.Fatalf("unexpected encodings sequence: %v", seenEncodings)
+	}
+}
+
+func startTCPEchoServer(t *testing.T) string {
+	t.Helper()
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = echoLn.Close() })
+	go func() {
+		for {
+			c, aerr := echoLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	return echoLn.Addr().String()
+}
+
+func dialConnectTunnel(t *testing.T, proxyAddr, targetAddr string) (net.Conn, *bufio.Reader, *http.Response) {
+	t.Helper()
+	c, err := net.Dial("tcp", proxyAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetAddr, targetAddr)
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		_ = c.Close()
+		t.Fatalf("CONNECT %s response err: %v", targetAddr, err)
+	}
+	return c, br, resp
+}
+
+func TestConnectTelemetryBlockAndChainedProxyTunnel(t *testing.T) {
+	echoAddr := startTCPEchoServer(t)
+
+	// Ambient upstream HTTP CONNECT proxy requiring Basic Auth
+	var upstreamProxyAuthSeen atomic.Bool
+	ambientProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("alice:secret"))
+		if r.Header.Get("Proxy-Authorization") == wantAuth {
+			upstreamProxyAuthSeen.Store(true)
+		} else {
+			http.Error(w, "proxy auth required", http.StatusProxyAuthRequired)
+			return
+		}
+		targetConn, derr := net.Dial("tcp", r.Host)
+		if derr != nil {
+			http.Error(w, "dial", http.StatusBadGateway)
+			return
+		}
+		hj, _ := w.(http.Hijacker)
+		cliConn, _, _ := hj.Hijack()
+		_, _ = cliConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+		go func() {
+			_, _ = io.Copy(targetConn, cliConn)
+			_ = targetConn.Close()
+		}()
+		_, _ = io.Copy(cliConn, targetConn)
+		_ = cliConn.Close()
+	}))
+	defer ambientProxy.Close()
+
+	ambURL, _ := url.Parse(ambientProxy.URL)
+	ambURL.User = url.UserPassword("alice", "secret")
+
+	srv := startTestProxy(t, func(c *proxy.Config) {
+		c.UpstreamProxyURL = ambURL
+		c.BlockTelemetry = true
+	}, "http://127.0.0.1:1")
+
+	// 1. Telemetry host CONNECT play.googleapis.com:443 must immediately get 403 Forbidden.
+	c1, _, resp1 := dialConnectTunnel(t, srv.Addr(), "play.googleapis.com:443")
+	_ = resp1.Body.Close()
+	_ = c1.Close()
+	if resp1.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for play.googleapis.com, got %d", resp1.StatusCode)
+	}
+
+	// 1b. Self-referential CONNECT to srv.Addr() must get 508 Loop Detected.
+	cLoop, _, respLoop := dialConnectTunnel(t, srv.Addr(), srv.Addr())
+	_ = respLoop.Body.Close()
+	_ = cLoop.Close()
+	if respLoop.StatusCode != http.StatusLoopDetected {
+		t.Fatalf("expected 508 Loop Detected for self CONNECT, got %d", respLoop.StatusCode)
+	}
+
+	// 2. Non-telemetry host tunnels seamlessly through the authenticated ambient proxy.
+	c2, br2, resp2 := dialConnectTunnel(t, srv.Addr(), echoAddr)
+	defer c2.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 tunnel established, got %d", resp2.StatusCode)
+	}
+	msg := "hello-through-chained-connect\n"
+	if _, err := c2.Write([]byte(msg)); err != nil {
+		t.Fatal(err)
+	}
+	echoed, err := br2.ReadString('\n')
+	if err != nil || echoed != msg {
+		t.Fatalf("tunnel echo mismatch: got %q err=%v", echoed, err)
+	}
+	if !upstreamProxyAuthSeen.Load() {
+		t.Fatal("ambient upstream proxy did not receive Basic Proxy-Authorization")
+	}
+
+	// 3. Status endpoint redacts proxy password and reports blocked telemetry count.
+	stResp, err := http.Get(srv.URL() + proxy.StatusPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSt, _ := io.ReadAll(stResp.Body)
+	_ = stResp.Body.Close()
+	if strings.Contains(string(rawSt), "secret") {
+		t.Fatalf("status endpoint leaked proxy password: %s", string(rawSt))
+	}
+	var snap proxy.Snapshot
+	_ = json.Unmarshal(rawSt, &snap)
+	if snap.TelemetryBlockedCount != 1 || snap.ConnectTunnelsTotal != 1 {
+		t.Fatalf("unexpected tunnel metrics: %+v", snap)
+	}
+}
+
+func TestSOCKS5UpstreamTunnel(t *testing.T) {
+	echoAddr := startTCPEchoServer(t)
+
+	// Minimal in-test SOCKS5 server (no-auth)
+	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksLn.Close()
+	go func() {
+		for {
+			sc, aerr := socksLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var greet [3]byte
+				if _, rerr := io.ReadFull(c, greet[:]); rerr != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x00})
+				var hdr [4]byte
+				if _, rerr := io.ReadFull(c, hdr[:]); rerr != nil {
+					return
+				}
+				var ip [4]byte
+				var portBytes [2]byte
+				_, _ = io.ReadFull(c, ip[:])
+				_, _ = io.ReadFull(c, portBytes[:])
+				port := int(portBytes[0])<<8 | int(portBytes[1])
+				target, derr := net.Dial("tcp", net.JoinHostPort(net.IP(ip[:]).String(), strconv.Itoa(port)))
+				if derr != nil {
+					return
+				}
+				defer target.Close()
+				_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+				go func() { _, _ = io.Copy(target, c); _ = target.Close() }()
+				_, _ = io.Copy(c, target)
+			}(sc)
+		}
+	}()
+
+	socksURL, _ := url.Parse("socks5://" + socksLn.Addr().String())
+	srv := startTestProxy(t, func(c *proxy.Config) {
+		c.UpstreamProxyURL = socksURL
+	}, "http://127.0.0.1:1")
+
+	cli, br, resp := dialConnectTunnel(t, srv.Addr(), echoAddr)
+	defer cli.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SOCKS5 tunnel failed: %d", resp.StatusCode)
+	}
+	_, _ = cli.Write([]byte("socks5-ok\n"))
+	got, err := br.ReadString('\n')
+	if err != nil || got != "socks5-ok\n" {
+		t.Fatalf("SOCKS5 echo mismatch: %q %v", got, err)
+	}
+}
+
+func TestConcurrentPoolReuseAndEarlyReject(t *testing.T) {
+	var callIdx atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := callIdx.Add(1)
+		// Every 3rd request rejects early without draining the 512 KiB compressed stream,
+		// exercising concurrent Read/Close synchronization in gzipStreamReader.
+		if n%3 == 0 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		gr, err := gzip.NewReader(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		decoded, err := io.ReadAll(gr)
+		_ = gr.Close()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, "len=%d", len(decoded))
+	}))
+	defer upstream.Close()
+
+	srv := startTestProxy(t, func(c *proxy.Config) {
+		c.GzipLevel = 1
+		c.LogRequests = true
+	}, upstream.URL)
+
+	payload := bytes.Repeat([]byte(`{"turn":"concurrent-pool-stress-test"}`), 15000) // ~570 KiB
+	var wg sync.WaitGroup
+	errCh := make(chan error, 24)
+
+	for range 24 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Post(srv.URL()+"/v1internal:streamGenerateContent", "application/json", bytes.NewReader(payload))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusTooManyRequests {
+				errCh <- fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
+				return
+			}
+			if resp.StatusCode == http.StatusOK && string(body) != fmt.Sprintf("len=%d", len(payload)) {
+				errCh <- errors.New("corrupted decompressed payload under concurrency: " + string(body))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestConfigSelfLoopGuardAndMergeNoProxy(t *testing.T) {
+	got := proxy.MergeNoProxy("10.0.0.1, localhost ", "corp.internal,127.0.0.1", "extra.local")
+	for _, want := range []string{"10.0.0.1", "localhost", "corp.internal", "127.0.0.1", "::1", "extra.local"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("MergeNoProxy(%q) missing %q", got, want)
+		}
+	}
+
+	cfg := proxy.DefaultConfig()
+	selfProxy, _ := proxy.ParseProxyURL("http://localhost:18320")
+	cfg.UpstreamProxyURL = selfProxy
+	if err := cfg.Validate("127.0.0.1:18320"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UpstreamProxyURL != nil {
+		t.Fatalf("expected self-referential loopback proxy to be cleared, got %v", cfg.UpstreamProxyURL)
+	}
+
+	for raw, want := range map[string]string{
+		":18320":                    "http://127.0.0.1:18320",
+		"0.0.0.0:18320":             "http://127.0.0.1:18320",
+		"[::]:18320":                "http://[::1]:18320",
+		"http://0.0.0.0:18320/":     "http://127.0.0.1:18320",
+		"http://127.0.0.1:18320///": "http://127.0.0.1:18320",
+	} {
+		norm, err := proxy.NormalizeClientDialURL(raw)
+		if err != nil || norm != want {
+			t.Fatalf("NormalizeClientDialURL(%q) = (%q, %v), want %q", raw, norm, err, want)
+		}
+	}
+}
+
+func TestEmptyBodyFramingAndUpstreamBrokenSSEAbort(t *testing.T) {
+	var seenLen int64
+	var seenChunked bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/broken-sse" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				_, _ = w.Write([]byte("data: partial-chunk\n\n"))
+				fl.Flush()
+			}
+			// Abruptly close raw TCP socket mid-chunked response to trigger non-EOF read error.
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, _ := hj.Hijack()
+				if conn != nil {
+					_ = conn.Close()
+				}
+			}
+			return
+		}
+		seenLen = r.ContentLength
+		seenChunked = len(r.TransferEncoding) > 0
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	srv := startTestProxy(t, func(c *proxy.Config) { c.LogRequests = true }, upstream.URL)
+
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost} {
+		req, _ := http.NewRequest(method, srv.URL()+"/v1internal:empty", http.NoBody)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s empty request err: %v", method, err)
+		}
+		_ = resp.Body.Close()
+		if seenLen != 0 || seenChunked {
+			t.Fatalf("%s empty body framing corrupted: ContentLength=%d chunked=%v", method, seenLen, seenChunked)
+		}
+	}
+
+	// Verify mid-stream upstream disconnect aborts downstream response rather than sending clean EOF.
+	resp, err := http.Get(srv.URL() + "/broken-sse")
+	if err != nil {
+		t.Fatalf("broken-sse initial GET err: %v", err)
+	}
+	_, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr == nil {
+		t.Fatal("expected downstream client to observe mid-stream read error, got clean nil EOF")
+	}
+}
+
+func TestForwardHTTPAuthSOCKS5AndCloseAbortsActiveTunnel(t *testing.T) {
+	// 1. Plain HTTP forward proxy request & telemetry host block
+	plainTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("PLAIN_FORWARD_OK"))
+	}))
+	defer plainTarget.Close()
+
+	srv := startTestProxy(t, nil, "http://127.0.0.1:1")
+	proxyURL, _ := url.Parse(srv.URL())
+	fwdClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	respOk, err := fwdClient.Get(plainTarget.URL + "/hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bOk, _ := io.ReadAll(respOk.Body)
+	_ = respOk.Body.Close()
+	if string(bOk) != "PLAIN_FORWARD_OK" {
+		t.Fatalf("plain forward body=%q", string(bOk))
+	}
+
+	respBlocked, err := fwdClient.Post("http://play.googleapis.com/log", "application/octet-stream", strings.NewReader("telemetry"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respBlocked.Body.Close()
+	if respBlocked.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for plain HTTP play.googleapis.com, got %d", respBlocked.StatusCode)
+	}
+
+	// 2. SOCKS5 username/password auth (method 0x02) + Server.Close() immediately aborting active tunnel
+	holdLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holdLn.Close()
+	go func() {
+		for {
+			c, aerr := holdLn.Accept()
+			if aerr != nil {
+				return
+			}
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}()
+
+	socksAuthLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socksAuthLn.Close()
+	go func() {
+		for {
+			sc, aerr := socksAuthLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var greet [4]byte
+				if _, rerr := io.ReadFull(c, greet[:]); rerr != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x02}) // require user/pass
+				var verAndULen [2]byte
+				if _, rerr := io.ReadFull(c, verAndULen[:]); rerr != nil {
+					return
+				}
+				uBuf := make([]byte, verAndULen[1])
+				_, _ = io.ReadFull(c, uBuf)
+				var pLen [1]byte
+				_, _ = io.ReadFull(c, pLen[:])
+				pBuf := make([]byte, pLen[0])
+				_, _ = io.ReadFull(c, pBuf)
+				if string(uBuf) != "u1" || string(pBuf) != "p1" {
+					_, _ = c.Write([]byte{0x01, 0x01})
+					return
+				}
+				_, _ = c.Write([]byte{0x01, 0x00})
+
+				var hdr [4]byte
+				_, _ = io.ReadFull(c, hdr[:])
+				var ip [4]byte
+				var portBytes [2]byte
+				_, _ = io.ReadFull(c, ip[:])
+				_, _ = io.ReadFull(c, portBytes[:])
+				port := int(portBytes[0])<<8 | int(portBytes[1])
+				target, derr := net.Dial("tcp", net.JoinHostPort(net.IP(ip[:]).String(), strconv.Itoa(port)))
+				if derr != nil {
+					return
+				}
+				defer target.Close()
+				_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
+				go func() { _, _ = io.Copy(target, c); _ = target.Close() }()
+				_, _ = io.Copy(c, target)
+			}(sc)
+		}
+	}()
+
+	socksAuthURL, _ := url.Parse("socks5://u1:p1@" + socksAuthLn.Addr().String())
+	srvCloseTest := startTestProxy(t, func(c *proxy.Config) {
+		c.UpstreamProxyURL = socksAuthURL
+	}, "http://127.0.0.1:1")
+
+	cliConn, br, resp := dialConnectTunnel(t, srvCloseTest.Addr(), holdLn.Addr().String())
+	defer cliConn.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated SOCKS5 tunnel status=%d", resp.StatusCode)
+	}
+
+	// Closing server must force-close active hijacked tunnel connections promptly.
+	readDone := make(chan error, 1)
+	go func() {
+		_, rerr := br.ReadByte()
+		readDone <- rerr
+	}()
+	srvCloseTest.Close()
+	select {
+	case <-readDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Server.Close() did not abort active CONNECT tunnel connection")
+	}
+}

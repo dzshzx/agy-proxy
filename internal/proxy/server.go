@@ -1,0 +1,559 @@
+package proxy
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/textproto"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var Version = "0.1.0"
+
+var hopByHopHeaders = []string{
+	"Connection",
+	"Proxy-Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+type Snapshot struct {
+	Service               string  `json:"service"`
+	Version               string  `json:"version"`
+	PID                   int     `json:"pid"`
+	Listen                string  `json:"listen"`
+	Upstream              string  `json:"upstream"`
+	UpstreamProxy         string  `json:"upstream_proxy,omitempty"`
+	UptimeSec             int64   `json:"uptime_sec"`
+	GzipLevel             int     `json:"gzip_level"`
+	GzipMinBytes          int     `json:"gzip_min_bytes"`
+	BlockTelemetry        bool    `json:"block_telemetry"`
+	OffloadMedia          bool    `json:"offload_media"`
+	OffloadKeepTurns      int     `json:"offload_keep_turns"`
+	RequestsTotal         uint64  `json:"requests_total"`
+	RequestsCompressed    uint64  `json:"requests_compressed"`
+	RawUploadBytes        uint64  `json:"raw_upload_bytes"`
+	SentUploadBytes       uint64  `json:"sent_upload_bytes"`
+	SavedGzipBytes        uint64  `json:"saved_gzip_bytes"`
+	CompressionRatio      float64 `json:"compression_ratio"`
+	MediaOffloadRequests  uint64  `json:"media_offload_requests"`
+	MediaOffloadItems     uint64  `json:"media_offload_items"`
+	SavedOffloadBytes     uint64  `json:"saved_offload_bytes"`
+	TelemetryBlockedCount uint64  `json:"telemetry_blocked_count"`
+	ConnectTunnelsTotal   uint64  `json:"connect_tunnels_total"`
+}
+
+type serverStats struct {
+	startedAt          time.Time
+	requestsTotal      atomic.Uint64
+	requestsCompressed atomic.Uint64
+	rawUploadBytes     atomic.Uint64
+	sentUploadBytes    atomic.Uint64
+	offloadRequests    atomic.Uint64
+	offloadItems       atomic.Uint64
+	offloadSavedBytes  atomic.Uint64
+	telemetryBlocked   atomic.Uint64
+	connectTunnels     atomic.Uint64
+}
+
+type Server struct {
+	cfg               Config
+	ln                net.Listener
+	httpSrv           *http.Server
+	transport         *http.Transport
+	baseCancel        context.CancelFunc
+	blockedHosts      map[string]struct{}
+	unsupportedGzip   sync.Map // path -> bool (remembers any path returning HTTP 415 on gzip)
+	stats             serverStats
+	defaultDoneCb     DoneFunc
+	logger            *log.Logger
+	closeOnce         sync.Once
+	tunnelMu          sync.Mutex
+	tunnelClosed      bool
+	activeTunnelConns map[net.Conn]struct{}
+}
+
+func Start(cfg Config, logger *log.Logger) (*Server, error) {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+	listenAddr := cfg.ListenAddr
+	if strings.TrimSpace(listenAddr) == "" {
+		listenAddr = "127.0.0.1:0"
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	actualAddr := ln.Addr().String()
+	if err := cfg.Validate(actualAddr); err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+
+	var proxyFunc func(*http.Request) (*url.URL, error)
+	if cfg.UpstreamProxyURL != nil {
+		proxyFunc = http.ProxyURL(cfg.UpstreamProxyURL)
+	}
+
+	tr := &http.Transport{
+		Proxy: proxyFunc,
+		DialContext: (&net.Dialer{
+			Timeout:   cfg.DialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		DisableCompression:    true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   cfg.DialTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
+	blocked := make(map[string]struct{}, len(cfg.BlockedHosts))
+	for _, h := range cfg.BlockedHosts {
+		if nh := normalizeHostOnly(h); nh != "" {
+			blocked[nh] = struct{}{}
+		}
+	}
+
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	s := &Server{
+		cfg:               cfg,
+		ln:                ln,
+		transport:         tr,
+		baseCancel:        baseCancel,
+		blockedHosts:      blocked,
+		stats:             serverStats{startedAt: time.Now()},
+		logger:            logger,
+		activeTunnelConns: make(map[net.Conn]struct{}),
+	}
+	s.defaultDoneCb = s.recordBodyStats
+	s.httpSrv = &http.Server{
+		Handler:           s,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return baseCtx
+		},
+	}
+
+	go func() {
+		_ = s.httpSrv.Serve(ln)
+	}()
+	return s, nil
+}
+
+func (s *Server) recordBodyStats(rawB, sentB int64, comp bool) {
+	if rawB > 0 {
+		s.stats.rawUploadBytes.Add(uint64(rawB))
+	}
+	if sentB > 0 {
+		s.stats.sentUploadBytes.Add(uint64(sentB))
+	}
+	if comp {
+		s.stats.requestsCompressed.Add(1)
+	}
+}
+
+func (s *Server) Addr() string {
+	if s == nil || s.ln == nil {
+		return ""
+	}
+	return s.ln.Addr().String()
+}
+
+func (s *Server) URL() string {
+	addr := s.Addr()
+	if addr == "" {
+		return ""
+	}
+	if norm, err := NormalizeClientDialURL(addr); err == nil {
+		return norm
+	}
+	return "http://" + addr
+}
+
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		s.baseCancel()
+		_ = s.httpSrv.Close()
+		s.transport.CloseIdleConnections()
+
+		s.tunnelMu.Lock()
+		s.tunnelClosed = true
+		for c := range s.activeTunnelConns {
+			_ = c.Close()
+		}
+		clear(s.activeTunnelConns)
+		s.tunnelMu.Unlock()
+	})
+}
+
+func (s *Server) registerTunnelPair(c1, c2 net.Conn) bool {
+	s.tunnelMu.Lock()
+	defer s.tunnelMu.Unlock()
+	if s.tunnelClosed {
+		return false
+	}
+	s.activeTunnelConns[c1] = struct{}{}
+	s.activeTunnelConns[c2] = struct{}{}
+	return true
+}
+
+func (s *Server) unregisterTunnelPair(c1, c2 net.Conn) {
+	s.tunnelMu.Lock()
+	delete(s.activeTunnelConns, c1)
+	delete(s.activeTunnelConns, c2)
+	s.tunnelMu.Unlock()
+}
+
+func (s *Server) Stats() Snapshot {
+	raw := s.stats.rawUploadBytes.Load()
+	sent := s.stats.sentUploadBytes.Load()
+	var saved uint64
+	if raw > sent {
+		saved = raw - sent
+	}
+	ratio := 1.0
+	if raw > 0 {
+		ratio = float64(sent) / float64(raw)
+	}
+	var upProxy string
+	if s.cfg.UpstreamProxyURL != nil {
+		upProxy = s.cfg.UpstreamProxyURL.Redacted()
+	}
+	return Snapshot{
+		Service:               "agy-proxy",
+		Version:               Version,
+		PID:                   os.Getpid(),
+		Listen:                s.Addr(),
+		Upstream:              s.cfg.UpstreamURL.Redacted(),
+		UpstreamProxy:         upProxy,
+		UptimeSec:             int64(time.Since(s.stats.startedAt).Seconds()),
+		GzipLevel:             s.cfg.GzipLevel,
+		GzipMinBytes:          s.cfg.GzipMinBytes,
+		BlockTelemetry:        s.cfg.BlockTelemetry,
+		OffloadMedia:          s.cfg.OffloadMedia,
+		OffloadKeepTurns:      s.cfg.OffloadKeepTurns,
+		RequestsTotal:         s.stats.requestsTotal.Load(),
+		RequestsCompressed:    s.stats.requestsCompressed.Load(),
+		RawUploadBytes:        raw,
+		SentUploadBytes:       sent,
+		SavedGzipBytes:        saved,
+		CompressionRatio:      ratio,
+		MediaOffloadRequests:  s.stats.offloadRequests.Load(),
+		MediaOffloadItems:     s.stats.offloadItems.Load(),
+		SavedOffloadBytes:     s.stats.offloadSavedBytes.Load(),
+		TelemetryBlockedCount: s.stats.telemetryBlocked.Load(),
+		ConnectTunnelsTotal:   s.stats.connectTunnels.Load(),
+	}
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		s.handleConnect(w, r)
+		return
+	}
+
+	if r.URL.Host != "" && !SameLoopbackEndpoint(r.URL.Host, s.Addr()) {
+		s.handleForwardHTTP(w, r)
+		return
+	}
+
+	if r.URL.Path == StatusPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(s.Stats())
+		return
+	}
+
+	s.handleCloudCodeReverseProxy(w, r)
+}
+
+func cloneOutboundRequest(r *http.Request) *http.Request {
+	outReq := r.Clone(r.Context())
+	outReq.RequestURI = ""
+	outReq.GetBody = nil
+	stripHopByHopHeaders(outReq.Header)
+	outReq.Header.Del("Expect")
+	return outReq
+}
+
+func (s *Server) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.isBlockedTelemetryHost(r.URL.Host) {
+		s.stats.telemetryBlocked.Add(1)
+		http.Error(w, "blocked by agy-proxy telemetry filter", http.StatusForbidden)
+		return
+	}
+	outReq := cloneOutboundRequest(r)
+	if outReq.Body == http.NoBody || outReq.ContentLength == 0 {
+		outReq.Body = nil
+	}
+	if outReq.Body != nil {
+		defer func() { _ = outReq.Body.Close() }()
+	}
+	resp, err := s.transport.RoundTrip(outReq)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
+		http.Error(w, "forward request failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	writeStreamingResponse(w, resp)
+}
+
+func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Request) {
+	var start time.Time
+	if s.cfg.LogRequests {
+		start = time.Now()
+	}
+	s.stats.requestsTotal.Add(1)
+
+	outReq := cloneOutboundRequest(r)
+	outReq.URL = resolveUpstreamURL(s.cfg.UpstreamURL, r.URL)
+	outReq.Host = s.cfg.UpstreamURL.Host
+
+	srcBody := r.Body
+	contentLen := r.ContentLength
+	eligiblePayload := isCompressibleMethod(r.Method) && srcBody != nil && srcBody != http.NoBody && contentLen != 0 && r.Header.Get("Content-Encoding") == ""
+
+	if s.cfg.OffloadMedia && eligiblePayload && IsInferenceGeneratePath(r.URL.Path) {
+		var rerr error
+		srcBody, contentLen, rerr = s.tryOffloadRequestBody(w, r)
+		if rerr != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			http.Error(w, "read request body failed", http.StatusBadRequest)
+			return
+		}
+	}
+
+	var logRaw, logSent atomic.Int64
+	doneCb := s.defaultDoneCb
+	if s.cfg.LogRequests {
+		doneCb = func(rawB, sentB int64, comp bool) {
+			logRaw.Store(rawB)
+			logSent.Store(sentB)
+			s.recordBodyStats(rawB, sentB, comp)
+		}
+	}
+
+	compressed := false
+	if srcBody == nil || srcBody == http.NoBody || contentLen == 0 {
+		if srcBody != nil && srcBody != http.NoBody {
+			_ = srcBody.Close()
+		}
+		outReq.Body = nil
+		outReq.ContentLength = 0
+		outReq.TransferEncoding = nil
+		outReq.Header.Del("Content-Length")
+		doneCb(0, 0, false)
+	} else {
+		level := gzip.NoCompression
+		if eligiblePayload && !s.isPathGzipUnsupported(r.URL.Path) {
+			level = s.cfg.GzipLevel
+		}
+		preparedBody, newLen, comp, perr := PrepareRequestBody(srcBody, contentLen, level, s.cfg.GzipMinBytes, doneCb)
+		if perr != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			http.Error(w, "read request body failed", http.StatusBadRequest)
+			return
+		}
+		compressed = comp
+		outReq.Body = preparedBody
+		outReq.ContentLength = newLen
+		outReq.TransferEncoding = nil
+		outReq.Header.Del("Content-Length")
+		if comp {
+			outReq.Header.Set("Content-Encoding", "gzip")
+		}
+		if outReq.Body != nil {
+			defer func() { _ = outReq.Body.Close() }()
+		}
+	}
+
+	resp, err := s.transport.RoundTrip(outReq)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
+		http.Error(w, "upstream request failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	if compressed && resp.StatusCode == http.StatusUnsupportedMediaType {
+		s.unsupportedGzip.Store(r.URL.Path, true)
+	}
+
+	if s.cfg.LogRequests {
+		defer func() {
+			if outReq.Body != nil {
+				_ = outReq.Body.Close()
+			}
+			s.logger.Printf("%s %s status=%d raw=%dB sent=%dB gzip=%v dur=%s",
+				r.Method, r.URL.Path, resp.StatusCode,
+				logRaw.Load(), logSent.Load(), compressed,
+				time.Since(start).Round(time.Millisecond))
+		}()
+	}
+
+	defer resp.Body.Close()
+	writeStreamingResponse(w, resp)
+}
+
+func (s *Server) tryOffloadRequestBody(w http.ResponseWriter, r *http.Request) (io.ReadCloser, int64, error) {
+	maxBytes := int64(s.cfg.OffloadMaxBody)
+	if r.ContentLength > maxBytes {
+		return r.Body, r.ContentLength, nil
+	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+
+	var buf bytes.Buffer
+	if r.ContentLength > 0 {
+		buf.Grow(int(min(r.ContentLength, 4<<20)) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(r.Body, maxBytes+1)); err != nil {
+		_ = r.Body.Close()
+		return nil, 0, err
+	}
+	if int64(buf.Len()) > maxBytes {
+		stitched := struct {
+			io.Reader
+			io.Closer
+		}{
+			Reader: io.MultiReader(bytes.NewReader(buf.Bytes()), r.Body),
+			Closer: r.Body,
+		}
+		return stitched, -1, nil
+	}
+	_ = r.Body.Close()
+
+	res := OffloadHistoricalMedia(buf.Bytes(), s.cfg.OffloadKeepTurns, s.cfg.OffloadMinBytes, s.cfg.OffloadTurnBudget)
+	if res.Rewritten {
+		s.stats.offloadRequests.Add(1)
+		s.stats.offloadItems.Add(uint64(res.RemovedItems))
+		s.stats.offloadSavedBytes.Add(uint64(res.SavedBytes))
+	}
+	return io.NopCloser(bytes.NewReader(res.Body)), int64(len(res.Body)), nil
+}
+
+func (s *Server) isPathGzipUnsupported(path string) bool {
+	_, blocked := s.unsupportedGzip.Load(path)
+	return blocked
+}
+
+func isCompressibleMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveUpstreamURL(base, reqURL *url.URL) *url.URL {
+	out := *base
+	basePath := strings.TrimRight(base.Path, "/")
+	reqPath := reqURL.Path
+	if reqPath == "" {
+		reqPath = "/"
+	} else if !strings.HasPrefix(reqPath, "/") {
+		reqPath = "/" + reqPath
+	}
+	out.Path = basePath + reqPath
+	out.RawPath = ""
+	if base.RawQuery == "" || reqURL.RawQuery == "" {
+		out.RawQuery = base.RawQuery + reqURL.RawQuery
+	} else {
+		out.RawQuery = base.RawQuery + "&" + reqURL.RawQuery
+	}
+	return &out
+}
+
+func stripHopByHopHeaders(h http.Header) {
+	if connHdr := h.Values("Connection"); len(connHdr) > 0 {
+		for _, v := range connHdr {
+			for token := range strings.SplitSeq(v, ",") {
+				if name := textproto.TrimString(token); name != "" {
+					h.Del(name)
+				}
+			}
+		}
+	}
+	for _, k := range hopByHopHeaders {
+		h.Del(k)
+	}
+}
+
+func writeStreamingResponse(w http.ResponseWriter, resp *http.Response) {
+	dstHdr := w.Header()
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			dstHdr.Add(k, v)
+		}
+	}
+	stripHopByHopHeaders(dstHdr)
+	w.WriteHeader(resp.StatusCode)
+
+	flusher, canFlush := w.(http.Flusher)
+	if canFlush {
+		flusher.Flush()
+	}
+
+	bp := GetCopyBuf()
+	buf := *bp
+	defer PutCopyBuf(bp)
+
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return
+			}
+			// Abort downstream connection/stream rather than writing a normal chunked EOF frame
+			// when upstream disconnects mid-stream.
+			panic(http.ErrAbortHandler)
+		}
+	}
+}

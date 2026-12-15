@@ -1,0 +1,5 @@
+/agy-proxy
+/agy-proxy.exe
+/dist/
+*.test
+*.out

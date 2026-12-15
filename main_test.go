@@ -1,0 +1,317 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/dzshzx/agy-proxy/internal/proxy"
+)
+
+func writeFakeAgyScript(t *testing.T, dir string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake agy test skipped on windows")
+	}
+	scriptPath := filepath.Join(dir, "agy")
+	script := `#!/bin/sh
+set -eu
+echo "ARGS=$*"
+echo "CLOUD_CODE_URL=${CLOUD_CODE_URL:-}"
+echo "HTTPS_PROXY=${HTTPS_PROXY:-}"
+echo "NO_PROXY=${NO_PROXY:-}"
+python3 - "$CLOUD_CODE_URL" <<'PY'
+import sys, urllib.request
+url = sys.argv[1] + "/v1internal:streamGenerateContent?alt=sse"
+body = (b'{"contents":[{"role":"user","parts":[{"text":"' + b'hello ' * 400 + b'"}]}]}')
+req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(req, timeout=5) as resp:
+    print("RESP=" + resp.read().decode())
+PY
+exit "${FAKE_AGY_EXIT:-0}"
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return scriptPath
+}
+
+func captureChildStdout(t *testing.T, fn func() int) (int, string) {
+	t.Helper()
+	origStdout := os.Stdout
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = wPipe
+
+	outCh := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(rPipe)
+		outCh <- b
+	}()
+
+	defer func() {
+		_ = wPipe.Close()
+		os.Stdout = origStdout
+		_ = rPipe.Close()
+	}()
+
+	code := fn()
+	_ = wPipe.Close()
+	os.Stdout = origStdout
+	captured := <-outCh
+	return code, string(captured)
+}
+
+func TestCLIShimWrapUnwrapAndExecE2E(t *testing.T) {
+	var upstreamGotGzip bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			upstreamGotGzip = true
+			gr, err := gzip.NewReader(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_, _ = io.ReadAll(gr)
+			_ = gr.Close()
+		}
+		_, _ = w.Write([]byte("STREAM_OK"))
+	}))
+	defer upstream.Close()
+
+	realBinDir := t.TempDir()
+	shimDir := t.TempDir()
+	fakeAgy := writeFakeAgyScript(t, realBinDir)
+
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+realBinDir+string(os.PathListSeparator)+origPath)
+	t.Setenv("AGY_PROXY_UPSTREAM", upstream.URL)
+	t.Setenv("AGY_PROXY_STANDALONE", "true")
+	t.Setenv("BASH_ENV", "")
+	t.Setenv("NO_PROXY", "upper.internal")
+	t.Setenv("no_proxy", "lower.internal")
+
+	// 1. Install shim via `wrap` and verify `findRealAgy` skips the shim and finds `realBinDir/agy`.
+	var out, errBuf bytes.Buffer
+	if code := runMain([]string{"agy-proxy", "wrap", "--shim-dir", shimDir, "--proxy-bin", "/bin/true"}, &out, &errBuf); code != 0 {
+		t.Fatalf("wrap failed (%d): %s", code, errBuf.String())
+	}
+	resolved, err := findRealAgy("")
+	if err != nil || resolved != fakeAgy {
+		t.Fatalf("findRealAgy resolved=%q err=%v, want=%q", resolved, err, fakeAgy)
+	}
+
+	// 2. Run `agy-proxy acp --process-per-session` and verify automatic --cloud_code_endpoint & --disable-telemetry injection + gzip proxy forwarding.
+	out.Reset()
+	errBuf.Reset()
+	exitCode, childOut := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "acp", "--process-per-session"}, &out, &errBuf)
+	})
+	if exitCode != 0 {
+		t.Fatalf("exec acp exit=%d stderr=%s out=%s", exitCode, errBuf.String(), childOut)
+	}
+	if !upstreamGotGzip {
+		t.Fatalf("upstream did not receive gzip-compressed request; childOut=%s", childOut)
+	}
+	for _, mustContain := range []string{
+		"--cloud_code_endpoint=http://127.0.0.1:",
+		"--disable-telemetry",
+		"--process-per-session",
+		"RESP=STREAM_OK",
+		"upper.internal",
+		"lower.internal",
+	} {
+		if !strings.Contains(childOut, mustContain) {
+			t.Fatalf("child output missing %q:\n%s", mustContain, childOut)
+		}
+	}
+
+	// 3. Propagates non-zero child exit code cleanly.
+	t.Setenv("FAKE_AGY_EXIT", "42")
+	code42, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "--", "-p", "hi"}, &out, &errBuf)
+	})
+	if code42 != 42 {
+		t.Fatalf("expected child exit code 42 propagated, got %d", code42)
+	}
+
+	// 4. `unwrap` removes managed shim cleanly.
+	out.Reset()
+	errBuf.Reset()
+	if code := runMain([]string{"agy-proxy", "unwrap", "--shim-dir", shimDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("unwrap failed: %s", errBuf.String())
+	}
+	if _, stErr := os.Stat(filepath.Join(shimDir, "agy")); !os.IsNotExist(stErr) {
+		t.Fatal("shim file still exists after unwrap")
+	}
+}
+
+func TestCLIStatusEnvAndVersion(t *testing.T) {
+	cfg := proxy.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	srv, err := proxy.Start(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	var out, errBuf bytes.Buffer
+	if code := runMain([]string{"agy-proxy", "status", "--addr", srv.Addr(), "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("status --json failed: %s", errBuf.String())
+	}
+	var snap proxy.Snapshot
+	if err := json.Unmarshal(out.Bytes(), &snap); err != nil || snap.Service != "agy-proxy" {
+		t.Fatalf("invalid status JSON: %s (%v)", out.String(), err)
+	}
+
+	out.Reset()
+	if code := runMain([]string{"agy-proxy", "status", "--addr", srv.Addr()}, &out, &errBuf); code != 0 {
+		t.Fatalf("status human output failed: %s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Upload Traffic:") {
+		t.Fatalf("unexpected human status: %s", out.String())
+	}
+
+	for _, sh := range []string{"zsh", "fish", "pwsh"} {
+		out.Reset()
+		if code := runMain([]string{"agy-proxy", "env", "--shell", sh}, &out, &errBuf); code != 0 || out.Len() == 0 {
+			t.Fatalf("env --shell %s failed (%d)", sh, code)
+		}
+	}
+
+	out.Reset()
+	if code := runMain([]string{"agy-proxy", "version"}, &out, &errBuf); code != 0 || !strings.Contains(out.String(), proxy.Version) {
+		t.Fatalf("version failed: %s", out.String())
+	}
+}
+
+func TestDaemonReuseInheritsDaemonFeatures(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("DAEMON_OK"))
+	}))
+	defer upstream.Close()
+
+	cfg := proxy.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.OffloadMedia = true
+	u, _ := proxy.ParseUpstreamURL(upstream.URL)
+	cfg.UpstreamURL = u
+	daemon, err := proxy.Start(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer daemon.Close()
+
+	realBinDir := t.TempDir()
+	fakeAgy := writeFakeAgyScript(t, realBinDir)
+	t.Setenv("BASH_ENV", "")
+	t.Setenv("PATH", realBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AGY_PROXY_LISTEN", "http://"+daemon.Addr()+"/")
+	t.Setenv("AGY_PROXY_UPSTREAM", upstream.URL)
+
+	var out, errBuf bytes.Buffer
+	// Passing wrapper-only `--agy` flag must NOT prevent reusing the running daemon.
+	code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "--agy", fakeAgy, "--", "-p", "ping"}, &out, &errBuf)
+	})
+	if code != 0 {
+		t.Fatalf("daemon reuse exec failed (%d): %s", code, errBuf.String())
+	}
+	if st := daemon.Stats(); st.RequestsTotal == 0 || st.RequestsCompressed == 0 {
+		t.Fatalf("expected daemon to serve wrapper request, got stats=%+v", st)
+	}
+
+	// Explicit AGY_PROXY_OFFLOAD_MEDIA=false env override must bypass the OffloadMedia=true daemon.
+	prevReqs := daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_OFFLOAD_MEDIA", "false")
+	codeOverride, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	})
+	if codeOverride != 0 {
+		t.Fatalf("env override exec failed (%d): %s", codeOverride, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal != prevReqs {
+		t.Fatal("expected env override AGY_PROXY_OFFLOAD_MEDIA=false to spawn ephemeral proxy instead of reusing incompatible daemon")
+	}
+}
+
+func TestInternalDoubleDashNoHijackWildcardDaemonAndShimGuards(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer upstream.Close()
+
+	// Daemon bound to 0.0.0.0:0 must normalize to 127.0.0.1:<port> for child CLOUD_CODE_URL.
+	cfg := proxy.DefaultConfig()
+	cfg.ListenAddr = "0.0.0.0:0"
+	u, _ := proxy.ParseUpstreamURL(upstream.URL)
+	cfg.UpstreamURL = u
+	daemon, err := proxy.Start(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer daemon.Close()
+
+	realBinDir := t.TempDir()
+	_ = writeFakeAgyScript(t, realBinDir)
+	t.Setenv("BASH_ENV", "")
+	t.Setenv("PATH", realBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AGY_PROXY_LISTEN", daemon.Addr())
+	t.Setenv("AGY_PROXY_UPSTREAM", upstream.URL)
+
+	var out, errBuf bytes.Buffer
+	// 1. Downstream `mcp add srv -- npx -y pkg` must NOT drop `mcp add srv` or execute `npx`;
+	//    and wildcard 0.0.0.0 daemon must inject 127.0.0.1 URL.
+	code, childOut := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "mcp", "add", "srv", "--", "echo", "hello"}, &out, &errBuf)
+	})
+	if code != 0 {
+		t.Fatalf("internal -- exec failed (%d): %s", code, errBuf.String())
+	}
+	if !strings.Contains(childOut, "ARGS=mcp add srv -- echo hello") {
+		t.Fatalf("internal -- arguments corrupted:\n%s", childOut)
+	}
+	if strings.Contains(childOut, "0.0.0.0") || strings.Contains(childOut, "[::]:") ||
+		(!strings.Contains(childOut, "CLOUD_CODE_URL=http://127.0.0.1:") && !strings.Contains(childOut, "CLOUD_CODE_URL=http://[::1]:")) ||
+		!strings.Contains(childOut, "RESP=OK") {
+		t.Fatalf("wildcard daemon address was not normalized to loopback:\n%s", childOut)
+	}
+
+	// 2. Transparent `agy` shim mode (`argv[0] == "agy"`) with argument "ls" or "test" must invoke real agy, never /bin/ls or /usr/bin/test.
+	codeShim, shimOut := captureChildStdout(t, func() int {
+		return runMain([]string{"agy", "ls", "-la"}, &out, &errBuf)
+	})
+	if codeShim != 0 || !strings.Contains(shimOut, "ARGS=ls -la") {
+		t.Fatalf("transparent shim hijacked system command instead of invoking real agy:\n%s", shimOut)
+	}
+
+	// 3. `wrap` and `unwrap` must refuse to overwrite or delete non-shim files and symlinks.
+	guardDir := t.TempDir()
+	shimName := "agy"
+	if runtime.GOOS == "windows" {
+		shimName = "agy.cmd"
+	}
+	nonShimPath := filepath.Join(guardDir, shimName)
+	if err := os.WriteFile(nonShimPath, []byte("not-a-shim"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if c := runMain([]string{"agy-proxy", "wrap", "--shim-dir", guardDir}, &out, &errBuf); c == 0 {
+		t.Fatal("wrap should refuse to overwrite non-shim file")
+	}
+	if c := runMain([]string{"agy-proxy", "unwrap", "--shim-dir", guardDir}, &out, &errBuf); c == 0 {
+		t.Fatal("unwrap should refuse to delete non-shim file")
+	}
+}
