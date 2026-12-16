@@ -54,6 +54,4 @@ The stripped static binary is ~7.3 MiB (~3.1 MiB `.tar.gz`) with zero external d
 
 ## Compliance and privacy
 
-- **Lossless default transport**: With default settings (`--offload-media=false`), `agy-proxy` does not modify JSON payloads, headers, or credentials; it applies standard RFC 9110 `Content-Encoding: gzip` transport compression.
-- **Opt-in media offloading**: `--offload-media` rewrites completed prior turns' media payloads before upload; when the model needs fine visual details from an earlier turn, it can call `read_file` again.
-- **Zero data retention**: `agy-proxy` never logs or stores tokens, headers, prompts, or responses.
+- **Lossless default transport**: With default settings (`--offload-media=false`), `agy-proxy` applies standard RFC 9110 `Content-Encoding: gzip` without modifying JSON payloads, headers, or credentials.
