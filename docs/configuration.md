@@ -46,14 +46,14 @@ Wrapper-only options (applicable to `exec` / default mode):
 
 When running in wrapper mode without `--standalone`, `agy-proxy` probes `/_agy_proxy/status` at `--listen` (80 ms timeout):
 
-- If no behavior-changing CLI flags are passed (`--agy`, `--standalone`, and `--listen` do not block reuse) and any explicitly set `AGY_PROXY_*` environment variables match the daemon's active configuration, the wrapper reuses the running daemon and inherits its feature toggles (such as `--offload-media=true`).
-- If behavior-changing CLI flags are passed, or an explicit `AGY_PROXY_*` environment variable differs from the running daemon, `agy-proxy` spawns a dedicated in-process proxy on `127.0.0.1:0` instead.
+- If no behavior-changing CLI flags are passed (`--agy`, `--standalone`, and `--listen` do not block reuse) and any explicitly set compatibility-checked `AGY_PROXY_*` variables (`AGY_PROXY_UPSTREAM`, `AGY_PROXY_UPSTREAM_PROXY`, `AGY_PROXY_GZIP_LEVEL`, `AGY_PROXY_GZIP_MIN_BYTES`, `AGY_PROXY_BLOCK_TELEMETRY`, `AGY_PROXY_OFFLOAD_MEDIA`, `AGY_PROXY_OFFLOAD_KEEP_TURNS`) match the daemon's active configuration, the wrapper reuses the running daemon and inherits its settings.
+- If behavior-changing CLI flags are passed, or any of those 7 compatibility-checked variables differs from the daemon (or `AGY_PROXY_STANDALONE=true`), `agy-proxy` spawns an in-process proxy on `127.0.0.1:0` instead. Note that `AGY_PROXY_OFFLOAD_MIN_BYTES`, `AGY_PROXY_OFFLOAD_TURN_BUDGET`, and `AGY_PROXY_LOG_REQUESTS` are not checked during daemon reuse; pass the corresponding CLI flag or `--standalone` to override a running daemon.
 - Wildcard daemon addresses (`:18320`, `0.0.0.0:18320`, `[::]:18320`) are normalized to loopback (`127.0.0.1` / `::1`) when injecting `CLOUD_CODE_URL` and `HTTPS_PROXY` into child processes.
 
 ## Shim management and proxy inheritance
 
 - **Default shim directory**: `~/.local/share/shims` (override with `--shim-dir`). Ensure this directory precedes the real `agy` binary in `PATH` so interactive shells, IDEs, and ACP hosts pick up the shim.
-- **Safety guards**: `wrap` and `unwrap` inspect target files and refuse to overwrite or delete symlinks or files without the `# Managed by agy-proxy` marker.
+- **Safety guards**: `wrap` and `unwrap` inspect target files and refuse to overwrite or delete symlinks or files without the `Managed by agy-proxy` marker (`# Managed by agy-proxy` on Unix, `REM Managed by agy-proxy` in Windows `agy.cmd`).
 - **Real binary resolution**: Searches `PATH` while skipping `agy-proxy` itself and managed shims. Use `--agy` or `AGY_PROXY_AGY_BIN` if `agy` lives outside `PATH`.
 - **Nested proxy preservation**: Before setting process-scoped `HTTPS_PROXY` for the child `agy`, `agy-proxy` records any ambient external proxy into `AGY_PROXY_SAVED_UPSTREAM` so nested invocations continue chaining through your corporate/local proxy instead of looping.
 - **`NO_PROXY` merging**: Combines existing `NO_PROXY` and `no_proxy` entries and appends `127.0.0.1`, `localhost`, `::1`, and the proxy host so loopback traffic bypasses external proxies.

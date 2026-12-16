@@ -2,14 +2,14 @@
 
 [简体中文](README.zh-CN.md)
 
-Local streaming gzip, HTTP/2 pool, and zero-CA telemetry proxy for Google Antigravity CLI.
+Local streaming gzip, HTTP/2 pool, and zero-CA telemetry proxy for `agy` CLI.
 
 ## Features
 
 - **Streaming gzip + HTTP/2**: `< 9 KiB`/req gzip (3.2x–4x) over pooled HTTP/2.
-- **Zero-CA telemetry block**: Disables ACP telemetry; returns `403` on `play.googleapis.com`.
+- **Zero-CA telemetry**: Disables ACP telemetry; `403` on `play.googleapis.com`.
 - **Media offload**: `--offload-media` swaps prior `inlineData` for `read_file` hints.
-- **Single binary, zero retention**: Go stdlib only; never logs or stores tokens or payloads.
+- **Zero retention**: Pure Go stdlib; never logs or stores tokens or payloads.
 
 ## Installation
 
