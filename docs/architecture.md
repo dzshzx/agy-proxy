@@ -1,0 +1,59 @@
+# Architecture & Benchmarks
+
+Back to [README](../README.md) · See also [Configuration & CLI Reference](configuration.md)
+
+## How it works without TLS MITM
+
+- **Model and control requests (`CLOUD_CODE_URL`)**: `agy` reads `CLOUD_CODE_URL`, and `agy acp` accepts `--cloud_code_endpoint`. Pointing it to `http://127.0.0.1:<port>` sends plain loopback HTTP to `agy-proxy`, which optionally offloads media, compresses the request stream, and forwards it over a pooled HTTPS + HTTP/2 transport (`ForceAttemptHTTP2: true`, up to 32 idle connections per host) to `https://daily-cloudcode-pa.googleapis.com`.
+- **Telemetry and external HTTPS (`HTTPS_PROXY`)**: When `--block-telemetry` is active, `agy-proxy` appends `--disable-telemetry` to `agy acp` and sets a process-scoped `HTTPS_PROXY=http://127.0.0.1:<port>` for the child `agy` process while forwarding allowed destinations through your existing external proxy (`http://`, `https://`, `socks5://`) or directly.
+  - `CONNECT play.googleapis.com:443` receives `403 Forbidden` before TLS starts. Clearcut treats `403` as non-retryable and drops the queued batch immediately—yielding zero telemetry upload bytes, no custom CA installation, no `/etc/hosts` changes, and no 5-second `FlushAndStop()` exit delay.
+  - All other `CONNECT` hosts (`aicode.googleapis.com`, `oauth2.googleapis.com`, `github.com`, `npmjs.org`, etc.) are raw-TCP tunneled with their original server certificates intact, so `git`, `curl`, and Node MCP servers run without `SSL_CERT_FILE` or `NODE_EXTRA_CA_CERTS`.
+
+## Streaming gzip and `agy` compatibility
+
+`PrepareRequestBody` probes each outbound request using a pooled 32 KiB buffer:
+
+- Empty bodies and bodies below `--gzip-min-bytes` pass through uncompressed with exact `Content-Length`.
+- Small payloads fitting within 32 KiB are compressed in-place, falling back to raw passthrough if incompressible (>= 98% of original size).
+- Payloads above 32 KiB stream through a pull-based pooled `gzip.Writer` with constant heap allocation (`< 9 KiB` per request, no full-body buffering or size ceiling).
+- Requests that already carry a `Content-Encoding` header are never double-compressed, and any upstream path returning `415 Unsupported Media Type` is remembered and exempted from compression.
+
+### `agy` version notes
+
+- **HTTP/2 & compression ([antigravity-cli#2172](https://github.com/google-antigravity/antigravity-cli/issues/2172))**: On `agy <= 1.5.31`, requests send full conversation history uncompressed on every tool-call turn and strip HTTP/2 ALPN (`http/1.1` only) on `daily-cloudcode-pa.googleapis.com`. On `1.5.30–1.5.31`, built-in gzip can be toggled directly via `export AGY_GZIP_REQUEST_MIN_BYTES=1024`. Starting with `agy 1.5.32`, direct connections to `*.googleapis.com` enable outbound `gziphttp` by default (`gzip-request-min-bytes = 1024`).
+- **Telemetry ([antigravity-cli#2476](https://github.com/google-antigravity/antigravity-cli/issues/2476), [#2425](https://github.com/google-antigravity/antigravity-cli/issues/2425))**: Setting `Enable Telemetry = Off` in `/config` redacts prompt text while still uploading per-step Clearcut events (16–18 KiB on a minimal turn, 50+ MiB over a long session) to `play.googleapis.com/log`; `--disable-telemetry` is only accepted by `agy acp` (verified through `1.5.32`).
+- **When to use `agy-proxy` on `agy 1.5.32+`**: Direct `agy` handles basic outbound gzip on `1.5.32+`. Use `agy-proxy` when you also want interactive Clearcut telemetry blocking, deterministic per-turn historical media offloading (`--offload-media`), shared HTTP/2 connection pooling across concurrent sessions or `/swarm` subagents, or live traffic accounting (`agy-proxy status`).
+
+## Historical multimodal `inlineData` offloading
+
+Related upstream issues: [antigravity-cli#1298](https://github.com/google-antigravity/antigravity-cli/issues/1298), [#2510](https://github.com/google-antigravity/antigravity-cli/issues/2510).
+
+While `agy 1.5.32+` degrades older inline media to text descriptors once a single request exceeds 24 MiB, incompressible video, audio, and image payloads below that cap are still re-uploaded on every stateless tool turn.
+
+When `--offload-media` is enabled on `:generateContent` and `:streamGenerateContent` requests (up to 256 MiB):
+
+- Requests without `"inlineData"` / `"inline_data"` skip JSON parsing completely via a fast byte scan.
+- Media inside the latest active user turn(s) (`--offload-keep-turns`, default `1`) stays intact across tool calls, bounded by `--offload-turn-budget` (default 32 MiB; oldest active media evicted first if exceeded).
+- Once a new user turn begins, completed prior turns' `inlineData` payloads >= `--offload-min-bytes` (both direct `part.inlineData` and `functionResponse.parts[].inlineData`) are replaced with a short text note instructing the model to call `read_file` again if raw inspection is needed.
+- Untouched JSON subtrees remain verbatim `json.RawMessage` slices so rewritten bytes stay deterministic across subsequent turns, keeping `thoughtSignature` verification intact and re-stabilizing server-side prefix KV cache hits on both Gemini and Claude models.
+
+## Benchmarks
+
+Measured on a 4.43 MiB multi-turn source-code JSON payload and a 15.0 MiB mixed JSON and video Base64 payload on Linux `amd64` (Intel i5-13600KF, Go standard library):
+
+| Payload | Mode | Wire size and ratio | Throughput | Heap allocated per request |
+| :--- | :--- | :--- | :--- | :--- |
+| 4.43 MiB code JSON | Uncompressed `agy` default | 4.43 MiB (100%) | n/a | n/a |
+| 4.43 MiB code JSON | Full-buffer double copy, level 6 | 1.12 MiB (25.3%, 3.95x) | 107 MB/s | 18,643 KiB |
+| 4.43 MiB code JSON | `agy-proxy` pooled stream, level 6 | 1.12 MiB (25.3%, 3.95x) | 121 MB/s | ~8.4 KiB |
+| 4.43 MiB code JSON | `agy-proxy` pooled stream, level 1 | 1.37 MiB (30.9%, 3.23x) | 209 MB/s | ~1.8 KiB |
+| 15.0 MiB JSON + video Base64 | Full-buffer double copy, level 6 | 13.3 MiB (92.6%, 1.08x) | 460 MB/s | 56,931 KiB |
+| 15.0 MiB JSON + video Base64 | `agy-proxy` stream + `--offload-media` | ~0.25 MiB (< 2%, > 50x) | > 1.5 GB/s | constant pool |
+
+The stripped static binary is ~7.3 MiB (~3.1 MiB `.tar.gz`) with zero external dependencies.
+
+## Compliance and privacy
+
+- **Lossless default transport**: With default settings (`--offload-media=false`), `agy-proxy` does not modify JSON payloads, headers, or credentials; it applies standard RFC 9110 `Content-Encoding: gzip` transport compression.
+- **Opt-in media offloading**: `--offload-media` rewrites completed prior turns' media payloads before upload; when the model needs fine visual details from an earlier turn, it can call `read_file` again.
+- **Zero data retention**: `agy-proxy` never logs or stores tokens, headers, prompts, or responses.
