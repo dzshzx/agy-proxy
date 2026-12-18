@@ -261,7 +261,7 @@ func (s *Server) Stats() Snapshot {
 		BlockTelemetry:        s.cfg.BlockTelemetry,
 		OffloadMedia:          s.cfg.OffloadMedia,
 		OffloadKeepTurns:      s.cfg.OffloadKeepTurns,
-		TierOverrides:         s.cfg.TierOverrides,
+		TierOverrides:         s.cfg.TierOverrides.Clone(),
 		RequestsTotal:         s.stats.requestsTotal.Load(),
 		RequestsCompressed:    s.stats.requestsCompressed.Load(),
 		RawUploadBytes:        raw,
@@ -345,6 +345,18 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 	outReq := cloneOutboundRequest(r)
 	outReq.URL = resolveUpstreamURL(s.cfg.UpstreamURL, r.URL)
 	outReq.Host = s.cfg.UpstreamURL.Host
+	rewriteTierResponse := r.Method != http.MethodHead && s.cfg.TierOverrides.Enabled() && IsFetchAvailableModelsPath(r.URL.Path)
+	clientAcceptsGzip := false
+	if rewriteTierResponse {
+		clientAcceptsGzip = acceptsGzip(r.Header.Values("Accept-Encoding"))
+		if clientAcceptsGzip {
+			outReq.Header.Set("Accept-Encoding", "gzip")
+		} else {
+			outReq.Header.Set("Accept-Encoding", "identity")
+		}
+		outReq.Header.Del("If-None-Match")
+		outReq.Header.Del("If-Modified-Since")
+	}
 
 	srcBody := r.Body
 	contentLen := r.ContentLength
@@ -434,69 +446,161 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 	}
 
 	defer resp.Body.Close()
-	if s.cfg.TierOverrides.Enabled() && resp.StatusCode == http.StatusOK && IsFetchAvailableModelsPath(r.URL.Path) {
-		s.writeTierRewrittenResponse(w, resp)
+	if rewriteTierResponse && resp.StatusCode == http.StatusOK {
+		s.writeTierRewrittenResponse(w, r, resp, clientAcceptsGzip)
 		return
 	}
 	writeStreamingResponse(w, resp)
 }
 
-func (s *Server) writeTierRewrittenResponse(w http.ResponseWriter, resp *http.Response) {
-	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	if ce != "" && ce != "identity" && ce != "gzip" {
-		writeStreamingResponse(w, resp)
-		return
+func acceptsGzip(vals []string) bool {
+	explicitSeen := false
+	explicitAllowed := false
+	wildcardAllowed := false
+	for _, v := range vals {
+		for part := range strings.SplitSeq(v, ",") {
+			enc, params, hasParams := strings.Cut(part, ";")
+			coding := strings.ToLower(strings.TrimSpace(enc))
+			if coding != "gzip" && coding != "x-gzip" && coding != "*" {
+				continue
+			}
+			q, ok := parseQualityParam(params, hasParams)
+			if !ok {
+				continue
+			}
+			if coding == "*" {
+				if q > 0 {
+					wildcardAllowed = true
+				}
+				continue
+			}
+			explicitSeen = true
+			if q == 0 {
+				return false
+			}
+			explicitAllowed = true
+		}
 	}
-	if resp.ContentLength > DefaultTierMaxResponseBody {
+	if explicitSeen {
+		return explicitAllowed
+	}
+	return wildcardAllowed
+}
+
+func parseQualityParam(params string, hasParams bool) (float64, bool) {
+	if !hasParams {
+		return 1.0, true
+	}
+	q := 1.0
+	for p := range strings.SplitSeq(params, ";") {
+		k, qv, ok := strings.Cut(strings.TrimSpace(p), "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+			continue
+		}
+		f, err := strconv.ParseFloat(strings.TrimSpace(qv), 64)
+		if err != nil || f < 0 || f > 1 {
+			return 0, false
+		}
+		if f < q {
+			q = f
+		}
+	}
+	return q, true
+}
+
+func singleContentEncoding(vals []string) (coding string, ok bool) {
+	for _, v := range vals {
+		for part := range strings.SplitSeq(v, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok == "" {
+				continue
+			}
+			if coding != "" {
+				return "", false
+			}
+			coding = tok
+		}
+	}
+	return coding, true
+}
+
+func deleteRepresentationValidators(h http.Header) {
+	h.Del("ETag")
+	h.Del("Content-MD5")
+	h.Del("Digest")
+	h.Del("Content-Digest")
+	h.Del("Repr-Digest")
+}
+
+func ensureVaryAcceptEncoding(h http.Header) {
+	for _, v := range h.Values("Vary") {
+		for tok := range strings.SplitSeq(v, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "*" || strings.EqualFold(t, "Accept-Encoding") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Accept-Encoding")
+}
+
+func (s *Server) writeTierRewrittenResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, clientAcceptsGzip bool) {
+	ce, singleCE := singleContentEncoding(resp.Header.Values("Content-Encoding"))
+	if !singleCE || (ce != "" && ce != "identity" && ce != "gzip") || resp.ContentLength > DefaultTierMaxResponseBody {
 		writeStreamingResponse(w, resp)
 		return
 	}
 
-	var buf bytes.Buffer
+	var growHint int64
 	if resp.ContentLength > 0 {
-		buf.Grow(int(min(resp.ContentLength, 1<<20)) + bytes.MinRead)
+		growHint = min(resp.ContentLength, 1<<20)
 	}
-	if _, err := buf.ReadFrom(io.LimitReader(resp.Body, DefaultTierMaxResponseBody+1)); err != nil {
+	raw, exceeded, err := readWithLimit(resp.Body, DefaultTierMaxResponseBody, growHint)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
 		http.Error(w, "upstream response read failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	if int64(buf.Len()) > DefaultTierMaxResponseBody {
+	if exceeded {
 		respCopy := *resp
-		respCopy.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf.Bytes()), resp.Body))
+		respCopy.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), resp.Body))
 		writeStreamingResponse(w, &respCopy)
 		return
 	}
 
-	raw := buf.Bytes()
-	plain := raw
-	canRewrite := true
-	if ce == "gzip" {
-		decoded, err := gunzipWithLimit(raw, DefaultTierMaxResponseBody)
-		if err != nil {
-			canRewrite = false
-		} else {
-			plain = decoded
-		}
-	}
-
 	var res TierRewriteResult
-	if canRewrite {
-		res = RewriteFetchAvailableModels(plain, s.cfg.TierOverrides)
+	var decodedPlain []byte
+	if ce == "gzip" {
+		plain, gerr := gunzipWithLimit(raw, DefaultTierMaxResponseBody)
+		if gerr != nil {
+			if s.cfg.LogRequests {
+				s.logger.Printf("%s %s tier-rewrite gunzip skipped: %v", r.Method, r.URL.Path, gerr)
+			}
+		} else {
+			decodedPlain = plain
+			res = RewriteFetchAvailableModels(plain, s.cfg.TierOverrides)
+		}
+	} else {
+		res = RewriteFetchAvailableModels(raw, s.cfg.TierOverrides)
 	}
 
 	dstHdr := w.Header()
-	for k, vals := range resp.Header {
-		for _, v := range vals {
-			dstHdr.Add(k, v)
-		}
-	}
-	stripHopByHopHeaders(dstHdr)
+	copyResponseHeaders(dstHdr, resp.Header)
 
 	out := raw
 	if res.Rewritten {
 		s.stats.tierRewriteRequests.Add(1)
 		dstHdr.Del("Content-Encoding")
+		deleteRepresentationValidators(dstHdr)
 		out = res.Body
+	} else if ce == "gzip" && decodedPlain != nil && !clientAcceptsGzip {
+		dstHdr.Del("Content-Encoding")
+		deleteRepresentationValidators(dstHdr)
+		out = decodedPlain
+	} else if ce == "gzip" {
+		ensureVaryAcceptEncoding(dstHdr)
 	}
 	dstHdr.Set("Content-Length", strconv.Itoa(len(out)))
 	w.WriteHeader(resp.StatusCode)
@@ -513,27 +617,28 @@ func (s *Server) tryOffloadRequestBody(w http.ResponseWriter, r *http.Request) (
 	_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
 	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 
-	var buf bytes.Buffer
+	var growHint int64
 	if r.ContentLength > 0 {
-		buf.Grow(int(min(r.ContentLength, 4<<20)) + bytes.MinRead)
+		growHint = min(r.ContentLength, 4<<20)
 	}
-	if _, err := buf.ReadFrom(io.LimitReader(r.Body, maxBytes+1)); err != nil {
+	raw, exceeded, err := readWithLimit(r.Body, maxBytes, growHint)
+	if err != nil {
 		_ = r.Body.Close()
 		return nil, 0, err
 	}
-	if int64(buf.Len()) > maxBytes {
+	if exceeded {
 		stitched := struct {
 			io.Reader
 			io.Closer
 		}{
-			Reader: io.MultiReader(bytes.NewReader(buf.Bytes()), r.Body),
+			Reader: io.MultiReader(bytes.NewReader(raw), r.Body),
 			Closer: r.Body,
 		}
 		return stitched, -1, nil
 	}
 	_ = r.Body.Close()
 
-	res := OffloadHistoricalMedia(buf.Bytes(), s.cfg.OffloadKeepTurns, s.cfg.OffloadMinBytes, s.cfg.OffloadTurnBudget)
+	res := OffloadHistoricalMedia(raw, s.cfg.OffloadKeepTurns, s.cfg.OffloadMinBytes, s.cfg.OffloadTurnBudget)
 	if res.Rewritten {
 		s.stats.offloadRequests.Add(1)
 		s.stats.offloadItems.Add(uint64(res.RemovedItems))
@@ -590,14 +695,17 @@ func stripHopByHopHeaders(h http.Header) {
 	}
 }
 
-func writeStreamingResponse(w http.ResponseWriter, resp *http.Response) {
-	dstHdr := w.Header()
-	for k, vals := range resp.Header {
+func copyResponseHeaders(dst, src http.Header) {
+	for k, vals := range src {
 		for _, v := range vals {
-			dstHdr.Add(k, v)
+			dst.Add(k, v)
 		}
 	}
-	stripHopByHopHeaders(dstHdr)
+	stripHopByHopHeaders(dst)
+}
+
+func writeStreamingResponse(w http.ResponseWriter, resp *http.Response) {
+	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 
 	flusher, canFlush := w.(http.Flusher)

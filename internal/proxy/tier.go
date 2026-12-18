@@ -6,17 +6,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 )
 
 const (
 	FetchAvailableModelsSuffix = ":fetchAvailableModels"
-	DefaultTierMaxResponseBody = 16 << 20 // 16 MiB safety cap for fetchAvailableModels JSON
+	DefaultTierMaxResponseBody = 16 << 20 // 16 MiB safety cap for :fetchAvailableModels JSON
 )
 
 // TierOverrides specifies ordered preferred model IDs to prepend to each
-// tieredModelIds list returned by /v1internal:fetchAvailableModels.
+// tieredModelIds list returned by :fetchAvailableModels responses.
 // Cloud-returned fallback entries are preserved after the prepended IDs.
 type TierOverrides struct {
 	Pro       []string `json:"pro,omitempty"`
@@ -28,10 +29,16 @@ func (t TierOverrides) Enabled() bool {
 	return len(t.Pro) > 0 || len(t.Flash) > 0 || len(t.FlashLite) > 0
 }
 
-func (t TierOverrides) Equal(other TierOverrides) bool {
-	return slices.Equal(t.Pro, other.Pro) &&
-		slices.Equal(t.Flash, other.Flash) &&
-		slices.Equal(t.FlashLite, other.FlashLite)
+func (t TierOverrides) IsZero() bool {
+	return !t.Enabled()
+}
+
+func (t TierOverrides) Clone() TierOverrides {
+	return TierOverrides{
+		Pro:       slices.Clone(t.Pro),
+		Flash:     slices.Clone(t.Flash),
+		FlashLite: slices.Clone(t.FlashLite),
+	}
 }
 
 func (t TierOverrides) Normalized() TierOverrides {
@@ -59,18 +66,7 @@ func (t TierOverrides) Summary() string {
 // ParseTierModelList parses a comma-separated list of model IDs, trimming whitespace,
 // dropping empty entries, and deduplicating while preserving order.
 func ParseTierModelList(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	var out []string
-	for part := range strings.SplitSeq(raw, ",") {
-		id := strings.TrimSpace(part)
-		if id == "" || slices.Contains(out, id) {
-			continue
-		}
-		out = append(out, id)
-	}
-	return out
+	return normalizeModelIDList([]string{raw})
 }
 
 func normalizeModelIDList(in []string) []string {
@@ -99,11 +95,15 @@ type TierRewriteResult struct {
 	Rewritten bool
 }
 
+type discardJSON struct{}
+
+func (*discardJSON) UnmarshalJSON([]byte) error { return nil }
+
 // RewriteFetchAvailableModels prepends configured tier model IDs to the corresponding
-// tieredModelIds arrays in a /v1internal:fetchAvailableModels JSON response, keeping
+// tieredModelIds arrays in a :fetchAvailableModels JSON response, keeping
 // the original cloud-returned entries as deduplicated fallbacks.
-// Only model IDs present in the response's "models" catalog are applied so typos or
-// retired model IDs cannot break subagent tier resolution.
+// Only model IDs present (and non-null) in the response's "models" catalog are applied
+// so typos or retired model IDs cannot break subagent tier resolution.
 func RewriteFetchAvailableModels(body []byte, overrides TierOverrides) TierRewriteResult {
 	norm := overrides.Normalized()
 	if !norm.Enabled() || len(body) == 0 {
@@ -119,7 +119,7 @@ func RewriteFetchAvailableModels(body []byte, overrides TierOverrides) TierRewri
 	if !ok {
 		return TierRewriteResult{Body: body}
 	}
-	var models map[string]json.RawMessage
+	var models map[string]*discardJSON
 	if err := json.Unmarshal(rawModels, &models); err != nil || len(models) == 0 {
 		return TierRewriteResult{Body: body}
 	}
@@ -142,14 +142,14 @@ func RewriteFetchAvailableModels(body []byte, overrides TierOverrides) TierRewri
 		{"flashLite", norm.FlashLite},
 	}
 
-	changed := false
+	var updatedTiers map[string][]string
 	for _, sp := range specs {
 		if len(sp.wanted) == 0 {
 			continue
 		}
 		validWanted := make([]string, 0, len(sp.wanted))
 		for _, id := range sp.wanted {
-			if _, exists := models[id]; exists {
+			if models[id] != nil {
 				validWanted = append(validWanted, id)
 			}
 		}
@@ -159,7 +159,23 @@ func RewriteFetchAvailableModels(body []byte, overrides TierOverrides) TierRewri
 
 		var existing []string
 		if rawList, exists := tiers[sp.jsonKey]; exists {
-			if err := json.Unmarshal(rawList, &existing); err != nil {
+			if bytes.Equal(bytes.TrimSpace(rawList), []byte("null")) {
+				continue
+			}
+			var nullable []*string
+			if err := json.Unmarshal(rawList, &nullable); err != nil {
+				continue
+			}
+			hasNullElem := false
+			existing = make([]string, 0, len(nullable))
+			for _, elem := range nullable {
+				if elem == nil {
+					hasNullElem = true
+					break
+				}
+				existing = append(existing, *elem)
+			}
+			if hasNullElem {
 				continue
 			}
 		}
@@ -175,29 +191,53 @@ func RewriteFetchAvailableModels(body []byte, overrides TierOverrides) TierRewri
 			continue
 		}
 
-		encoded, err := marshalCompactNoEscapeWithCap(merged, 256)
-		if err != nil {
-			continue
+		if updatedTiers == nil {
+			updatedTiers = make(map[string][]string, len(specs))
 		}
-		tiers[sp.jsonKey] = encoded
-		changed = true
+		updatedTiers[sp.jsonKey] = merged
 	}
 
-	if !changed {
+	if len(updatedTiers) == 0 {
 		return TierRewriteResult{Body: body}
 	}
 
-	encodedTiers, err := marshalCompactNoEscapeWithCap(tiers, len(rawTiers)+128)
-	if err != nil {
-		return TierRewriteResult{Body: body}
+	outTiers := make(map[string]any, len(tiers)+len(updatedTiers))
+	for k, v := range tiers {
+		outTiers[k] = v
 	}
-	root["tieredModelIds"] = encodedTiers
+	for k, merged := range updatedTiers {
+		outTiers[k] = merged
+	}
+	outRoot := make(map[string]any, len(root))
+	for k, v := range root {
+		outRoot[k] = v
+	}
+	outRoot["tieredModelIds"] = outTiers
 
-	out, err := marshalCompactNoEscapeWithCap(root, len(body)+128)
+	out, err := marshalCompactNoEscapeWithCap(outRoot, len(body)+128)
 	if err != nil {
 		return TierRewriteResult{Body: body}
 	}
 	return TierRewriteResult{Body: out, Rewritten: true}
+}
+
+func readWithLimit(r io.Reader, maxBytes, growHint int64) (data []byte, exceeded bool, err error) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	var buf bytes.Buffer
+	maxGrow := min(maxBytes, int64(math.MaxInt-bytes.MinRead))
+	if growHint > 0 && maxGrow > 0 {
+		buf.Grow(int(min(growHint, maxGrow)) + bytes.MinRead)
+	}
+	limit := maxBytes + 1
+	if maxBytes == math.MaxInt64 {
+		limit = math.MaxInt64
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(r, limit)); err != nil {
+		return nil, false, err
+	}
+	return buf.Bytes(), int64(buf.Len()) > maxBytes, nil
 }
 
 func gunzipWithLimit(compressed []byte, maxBytes int64) ([]byte, error) {
@@ -207,12 +247,16 @@ func gunzipWithLimit(compressed []byte, maxBytes int64) ([]byte, error) {
 	}
 	defer func() { _ = gr.Close() }()
 
-	var out bytes.Buffer
-	if _, err := out.ReadFrom(io.LimitReader(gr, maxBytes+1)); err != nil {
+	var growHint int64
+	if len(compressed) > 0 {
+		growHint = min(int64(len(compressed))*4, maxBytes, 1<<20)
+	}
+	out, exceeded, err := readWithLimit(gr, maxBytes, growHint)
+	if err != nil {
 		return nil, err
 	}
-	if int64(out.Len()) > maxBytes {
+	if exceeded {
 		return nil, fmt.Errorf("gunzipped response exceeds %d bytes", maxBytes)
 	}
-	return out.Bytes(), nil
+	return out, nil
 }

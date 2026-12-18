@@ -106,9 +106,9 @@ Common Proxy Flags (also configurable via AGY_PROXY_* env vars):
   --offload-media BOOL       Strip historical inlineData (video/image/audio) from completed turns (default false; AGY_PROXY_OFFLOAD_MEDIA)
   --offload-keep-turns INT   Active user turns to keep inline media intact (default %d; AGY_PROXY_OFFLOAD_KEEP_TURNS)
   --offload-min-bytes INT    Minimum base64 size to offload (default %d; AGY_PROXY_OFFLOAD_MIN_BYTES)
-  --tier-pro IDS             Comma-separated model IDs prepended to tieredModelIds.pro (AGY_PROXY_TIER_PRO)
-  --tier-flash IDS           Comma-separated model IDs prepended to tieredModelIds.flash (AGY_PROXY_TIER_FLASH)
-  --tier-flash-lite IDS      Comma-separated model IDs prepended to tieredModelIds.flashLite (AGY_PROXY_TIER_FLASH_LITE)
+  --tier-pro IDS             Comma-separated model IDs prepended to tieredModelIds.pro (default empty; AGY_PROXY_TIER_PRO)
+  --tier-flash IDS           Comma-separated model IDs prepended to tieredModelIds.flash (default empty; AGY_PROXY_TIER_FLASH)
+  --tier-flash-lite IDS      Comma-separated model IDs prepended to tieredModelIds.flashLite (default empty; AGY_PROXY_TIER_FLASH_LITE)
   --log-requests BOOL        Log per-request compression stats to stderr (default false; AGY_PROXY_LOG_REQUESTS)
 `, proxy.Version, proxy.DefaultServeAddr, proxy.DefaultServeAddr, proxy.DefaultCloudCodeUpstream,
 		proxy.DefaultGzipMinBytes, proxy.DefaultOffloadKeepTurns, proxy.DefaultOffloadMinBytes)
@@ -429,15 +429,20 @@ func probeDaemonCompatible(addr string, want proxy.Config) (string, proxy.Snapsh
 	if _, ok := os.LookupEnv("AGY_PROXY_OFFLOAD_KEEP_TURNS"); ok && snap.OffloadKeepTurns != want.OffloadKeepTurns {
 		return "", snap, false
 	}
-	wantTiers := want.TierOverrides.Normalized()
-	if _, ok := os.LookupEnv("AGY_PROXY_TIER_PRO"); ok && !slices.Equal(snap.TierOverrides.Pro, wantTiers.Pro) {
-		return "", snap, false
-	}
-	if _, ok := os.LookupEnv("AGY_PROXY_TIER_FLASH"); ok && !slices.Equal(snap.TierOverrides.Flash, wantTiers.Flash) {
-		return "", snap, false
-	}
-	if _, ok := os.LookupEnv("AGY_PROXY_TIER_FLASH_LITE"); ok && !slices.Equal(snap.TierOverrides.FlashLite, wantTiers.FlashLite) {
-		return "", snap, false
+	_, hasTierPro := os.LookupEnv("AGY_PROXY_TIER_PRO")
+	_, hasTierFlash := os.LookupEnv("AGY_PROXY_TIER_FLASH")
+	_, hasTierFlashLite := os.LookupEnv("AGY_PROXY_TIER_FLASH_LITE")
+	if hasTierPro || hasTierFlash || hasTierFlashLite {
+		wantTiers := want.TierOverrides.Normalized()
+		if hasTierPro && !slices.Equal(snap.TierOverrides.Pro, wantTiers.Pro) {
+			return "", snap, false
+		}
+		if hasTierFlash && !slices.Equal(snap.TierOverrides.Flash, wantTiers.Flash) {
+			return "", snap, false
+		}
+		if hasTierFlashLite && !slices.Equal(snap.TierOverrides.FlashLite, wantTiers.FlashLite) {
+			return "", snap, false
+		}
 	}
 	if _, ok := os.LookupEnv("AGY_PROXY_UPSTREAM_PROXY"); ok {
 		wantProxy := ""

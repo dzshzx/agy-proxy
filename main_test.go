@@ -196,30 +196,45 @@ func TestCLIStatusEnvAndVersion(t *testing.T) {
 	}
 }
 
-func TestDaemonReuseInheritsDaemonFeatures(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		_, _ = w.Write([]byte("DAEMON_OK"))
-	}))
-	defer upstream.Close()
-
+func startTestDaemonWithFakeAgy(t *testing.T, upstreamURL string, modify func(*proxy.Config)) (*proxy.Server, string) {
+	t.Helper()
 	cfg := proxy.DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.OffloadMedia = true
-	u, _ := proxy.ParseUpstreamURL(upstream.URL)
+	u, err := proxy.ParseUpstreamURL(upstreamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg.UpstreamURL = u
+	cfg.UpstreamProxyURL = nil
+	if modify != nil {
+		modify(&cfg)
+	}
 	daemon, err := proxy.Start(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer daemon.Close()
+	t.Cleanup(daemon.Close)
 
 	realBinDir := t.TempDir()
 	fakeAgy := writeFakeAgyScript(t, realBinDir)
 	t.Setenv("BASH_ENV", "")
 	t.Setenv("PATH", realBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AGY_PROXY_LISTEN", daemon.Addr())
+	t.Setenv("AGY_PROXY_UPSTREAM", upstreamURL)
+	return daemon, fakeAgy
+}
+
+func TestDaemonReuseInheritsDaemonFeatures(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("DAEMON_OK"))
+	}))
+	t.Cleanup(upstream.Close)
+
+	daemon, fakeAgy := startTestDaemonWithFakeAgy(t, upstream.URL, func(cfg *proxy.Config) {
+		cfg.OffloadMedia = true
+	})
 	t.Setenv("AGY_PROXY_LISTEN", "http://"+daemon.Addr()+"/")
-	t.Setenv("AGY_PROXY_UPSTREAM", upstream.URL)
 
 	var out, errBuf bytes.Buffer
 	// Passing wrapper-only `--agy` flag must NOT prevent reusing the running daemon.
@@ -252,20 +267,18 @@ func TestDaemonTierOverridesStatusAndReuseCompatibility(t *testing.T) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = w.Write([]byte("OK"))
 	}))
-	defer upstream.Close()
+	t.Cleanup(upstream.Close)
 
-	cfg := proxy.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	cfg.TierOverrides = proxy.TierOverrides{
-		Flash: []string{"gemini-helium-tiered-high"},
+	daemon, _ := startTestDaemonWithFakeAgy(t, upstream.URL, func(cfg *proxy.Config) {
+		cfg.TierOverrides = proxy.TierOverrides{
+			Flash: []string{"gemini-helium-tiered-high"},
+		}
+	})
+
+	for _, k := range []string{"AGY_PROXY_TIER_PRO", "AGY_PROXY_TIER_FLASH", "AGY_PROXY_TIER_FLASH_LITE"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
 	}
-	u, _ := proxy.ParseUpstreamURL(upstream.URL)
-	cfg.UpstreamURL = u
-	daemon, err := proxy.Start(cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer daemon.Close()
 
 	var out, errBuf bytes.Buffer
 	if code := runMain([]string{"agy-proxy", "status", "--addr", daemon.Addr()}, &out, &errBuf); code != 0 {
@@ -274,13 +287,6 @@ func TestDaemonTierOverridesStatusAndReuseCompatibility(t *testing.T) {
 	if !strings.Contains(out.String(), "Tier Overrides:") || !strings.Contains(out.String(), "flash=gemini-helium-tiered-high") {
 		t.Fatalf("expected Tier Overrides in status output, got:\n%s", out.String())
 	}
-
-	realBinDir := t.TempDir()
-	_ = writeFakeAgyScript(t, realBinDir)
-	t.Setenv("BASH_ENV", "")
-	t.Setenv("PATH", realBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("AGY_PROXY_LISTEN", daemon.Addr())
-	t.Setenv("AGY_PROXY_UPSTREAM", upstream.URL)
 
 	// Without AGY_PROXY_TIER_* set, wrapper inherits the daemon's active tier overrides.
 	if code, _ := captureChildStdout(t, func() int {
@@ -322,25 +328,12 @@ func TestInternalDoubleDashNoHijackWildcardDaemonAndShimGuards(t *testing.T) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = w.Write([]byte("OK"))
 	}))
-	defer upstream.Close()
+	t.Cleanup(upstream.Close)
 
 	// Daemon bound to 0.0.0.0:0 must normalize to 127.0.0.1:<port> for child CLOUD_CODE_URL.
-	cfg := proxy.DefaultConfig()
-	cfg.ListenAddr = "0.0.0.0:0"
-	u, _ := proxy.ParseUpstreamURL(upstream.URL)
-	cfg.UpstreamURL = u
-	daemon, err := proxy.Start(cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer daemon.Close()
-
-	realBinDir := t.TempDir()
-	_ = writeFakeAgyScript(t, realBinDir)
-	t.Setenv("BASH_ENV", "")
-	t.Setenv("PATH", realBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("AGY_PROXY_LISTEN", daemon.Addr())
-	t.Setenv("AGY_PROXY_UPSTREAM", upstream.URL)
+	_, _ = startTestDaemonWithFakeAgy(t, upstream.URL, func(cfg *proxy.Config) {
+		cfg.ListenAddr = "0.0.0.0:0"
+	})
 
 	var out, errBuf bytes.Buffer
 	// 1. Downstream `mcp add srv -- npx -y pkg` must NOT drop `mcp add srv` or execute `npx`;
@@ -354,9 +347,21 @@ func TestInternalDoubleDashNoHijackWildcardDaemonAndShimGuards(t *testing.T) {
 	if !strings.Contains(childOut, "ARGS=mcp add srv -- echo hello") {
 		t.Fatalf("internal -- arguments corrupted:\n%s", childOut)
 	}
-	if strings.Contains(childOut, "http://0.0.0.0") || strings.Contains(childOut, "http://[::]:") ||
-		(!strings.Contains(childOut, "CLOUD_CODE_URL=http://127.0.0.1:") && !strings.Contains(childOut, "CLOUD_CODE_URL=http://[::1]:")) ||
-		!strings.Contains(childOut, "RESP=OK") {
+	var gotCloudCodeURL, gotHTTPSProxy string
+	for line := range strings.SplitSeq(childOut, "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "CLOUD_CODE_URL="); ok {
+			gotCloudCodeURL = v
+		}
+		if v, ok := strings.CutPrefix(line, "HTTPS_PROXY="); ok {
+			gotHTTPSProxy = v
+		}
+	}
+	isLoopbackURL := func(u string) bool {
+		return !strings.Contains(u, "0.0.0.0") && !strings.Contains(u, "[::]:") &&
+			(strings.HasPrefix(u, "http://127.0.0.1:") || strings.HasPrefix(u, "http://[::1]:"))
+	}
+	if !isLoopbackURL(gotCloudCodeURL) || !isLoopbackURL(gotHTTPSProxy) || !strings.Contains(childOut, "RESP=OK") {
 		t.Fatalf("wildcard daemon address was not normalized to loopback:\n%s", childOut)
 	}
 

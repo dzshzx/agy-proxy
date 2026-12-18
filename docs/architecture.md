@@ -39,11 +39,13 @@ When `--offload-media` is enabled on `:generateContent` and `:streamGenerateCont
 
 ## Subagent tier model overrides
 
-When any of `--tier-pro`, `--tier-flash`, or `--tier-flash-lite` (or `AGY_PROXY_TIER_*`) is configured, `agy-proxy` inspects HTTP `200` responses from `/v1internal:fetchAvailableModels` (transparently handling both plain and gzip-encoded responses up to 16 MiB):
+When any of `--tier-pro`, `--tier-flash`, or `--tier-flash-lite` (or `AGY_PROXY_TIER_*`) is configured, `agy-proxy` inspects non-`HEAD` HTTP `200` responses from `:fetchAvailableModels` (up to 16 MiB):
 
-- Only model IDs already present in the response's `models` catalog are applied; unknown or retired IDs are ignored so subagent tier resolution never breaks.
+- Outbound `:fetchAvailableModels` requests normalize `Accept-Encoding` to `gzip` (when the client accepts gzip) or `identity` and strip `If-None-Match` / `If-Modified-Since` so upstream responses are decodable and reflect active overrides.
+- Only model IDs already present (and non-null) in the response's `models` catalog are applied; unknown or retired IDs are ignored so subagent tier resolution never breaks.
 - Valid configured IDs are prepended to the corresponding `tieredModelIds` array (`pro`, `flash`, `flashLite`) in order, and the server's original entries remain behind them as deduplicated fallbacks.
-- When no tier flags are configured (the default), `:fetchAvailableModels` responses stream through untouched.
+- When a response is rewritten, `Content-Encoding` and representation validators (`ETag`, `Content-MD5`, `Digest`, `Content-Digest`, `Repr-Digest`) are stripped, returning uncompressed JSON with updated `Content-Length`.
+- When no tier flags are configured (the default), `:fetchAvailableModels` requests and responses stream through untouched.
 
 ## Benchmarks
 

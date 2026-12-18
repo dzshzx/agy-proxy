@@ -9,7 +9,7 @@ Back to [README](../README.md) · See also [Architecture & Benchmarks](architect
 | `agy-proxy [--] [agy args...]` | Default wrapper mode (`exec`): forwards arguments to the real `agy` through a local proxy or compatible daemon |
 | `agy-proxy exec [flags] -- [args...]` | Explicit wrapper mode (`run` alias also supported) with leading proxy flags |
 | `agy-proxy serve [flags]` | Start a persistent local proxy daemon |
-| `agy-proxy status [--addr ADDR] [--json]` | Query live compression, offload, and telemetry metrics from a running daemon |
+| `agy-proxy status [--addr ADDR] [--json]` | Query live compression, offload, tier override, and telemetry metrics from a running daemon |
 | `agy-proxy wrap [--shim-dir DIR] [--proxy-bin BIN]` | Install a transparent `agy` shim script (`agy.cmd` on Windows) |
 | `agy-proxy unwrap [--shim-dir DIR]` | Remove the managed `agy` shim script |
 | `agy-proxy env [--shell auto\|sh\|bash\|zsh\|fish\|pwsh]` | Print a shell wrapper function for `agy` |
