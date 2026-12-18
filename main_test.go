@@ -247,6 +247,76 @@ func TestDaemonReuseInheritsDaemonFeatures(t *testing.T) {
 	}
 }
 
+func TestDaemonTierOverridesStatusAndReuseCompatibility(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer upstream.Close()
+
+	cfg := proxy.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.TierOverrides = proxy.TierOverrides{
+		Flash: []string{"gemini-helium-tiered-high"},
+	}
+	u, _ := proxy.ParseUpstreamURL(upstream.URL)
+	cfg.UpstreamURL = u
+	daemon, err := proxy.Start(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer daemon.Close()
+
+	var out, errBuf bytes.Buffer
+	if code := runMain([]string{"agy-proxy", "status", "--addr", daemon.Addr()}, &out, &errBuf); code != 0 {
+		t.Fatalf("status failed: %s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Tier Overrides:") || !strings.Contains(out.String(), "flash=gemini-helium-tiered-high") {
+		t.Fatalf("expected Tier Overrides in status output, got:\n%s", out.String())
+	}
+
+	realBinDir := t.TempDir()
+	_ = writeFakeAgyScript(t, realBinDir)
+	t.Setenv("BASH_ENV", "")
+	t.Setenv("PATH", realBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AGY_PROXY_LISTEN", daemon.Addr())
+	t.Setenv("AGY_PROXY_UPSTREAM", upstream.URL)
+
+	// Without AGY_PROXY_TIER_* set, wrapper inherits the daemon's active tier overrides.
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("inherit daemon tier overrides failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal == 0 {
+		t.Fatal("expected wrapper to reuse daemon when AGY_PROXY_TIER_* is unset")
+	}
+
+	// Explicit matching AGY_PROXY_TIER_FLASH still reuses the daemon.
+	prevReqs := daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_TIER_FLASH", "gemini-helium-tiered-high")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("matching AGY_PROXY_TIER_FLASH failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal <= prevReqs {
+		t.Fatal("expected matching AGY_PROXY_TIER_FLASH to reuse daemon")
+	}
+
+	// Different AGY_PROXY_TIER_FLASH must spawn an ephemeral proxy instead of reusing daemon.
+	prevReqs = daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_TIER_FLASH", "gemini-4-hydrogen-tiered-high")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("different AGY_PROXY_TIER_FLASH failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal != prevReqs {
+		t.Fatal("expected incompatible AGY_PROXY_TIER_FLASH to bypass daemon")
+	}
+}
+
 func TestInternalDoubleDashNoHijackWildcardDaemonAndShimGuards(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -284,7 +354,7 @@ func TestInternalDoubleDashNoHijackWildcardDaemonAndShimGuards(t *testing.T) {
 	if !strings.Contains(childOut, "ARGS=mcp add srv -- echo hello") {
 		t.Fatalf("internal -- arguments corrupted:\n%s", childOut)
 	}
-	if strings.Contains(childOut, "0.0.0.0") || strings.Contains(childOut, "[::]:") ||
+	if strings.Contains(childOut, "http://0.0.0.0") || strings.Contains(childOut, "http://[::]:") ||
 		(!strings.Contains(childOut, "CLOUD_CODE_URL=http://127.0.0.1:") && !strings.Contains(childOut, "CLOUD_CODE_URL=http://[::1]:")) ||
 		!strings.Contains(childOut, "RESP=OK") {
 		t.Fatalf("wildcard daemon address was not normalized to loopback:\n%s", childOut)

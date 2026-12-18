@@ -13,6 +13,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,42 +35,45 @@ var hopByHopHeaders = []string{
 }
 
 type Snapshot struct {
-	Service               string  `json:"service"`
-	Version               string  `json:"version"`
-	PID                   int     `json:"pid"`
-	Listen                string  `json:"listen"`
-	Upstream              string  `json:"upstream"`
-	UpstreamProxy         string  `json:"upstream_proxy,omitempty"`
-	UptimeSec             int64   `json:"uptime_sec"`
-	GzipLevel             int     `json:"gzip_level"`
-	GzipMinBytes          int     `json:"gzip_min_bytes"`
-	BlockTelemetry        bool    `json:"block_telemetry"`
-	OffloadMedia          bool    `json:"offload_media"`
-	OffloadKeepTurns      int     `json:"offload_keep_turns"`
-	RequestsTotal         uint64  `json:"requests_total"`
-	RequestsCompressed    uint64  `json:"requests_compressed"`
-	RawUploadBytes        uint64  `json:"raw_upload_bytes"`
-	SentUploadBytes       uint64  `json:"sent_upload_bytes"`
-	SavedGzipBytes        uint64  `json:"saved_gzip_bytes"`
-	CompressionRatio      float64 `json:"compression_ratio"`
-	MediaOffloadRequests  uint64  `json:"media_offload_requests"`
-	MediaOffloadItems     uint64  `json:"media_offload_items"`
-	SavedOffloadBytes     uint64  `json:"saved_offload_bytes"`
-	TelemetryBlockedCount uint64  `json:"telemetry_blocked_count"`
-	ConnectTunnelsTotal   uint64  `json:"connect_tunnels_total"`
+	Service               string        `json:"service"`
+	Version               string        `json:"version"`
+	PID                   int           `json:"pid"`
+	Listen                string        `json:"listen"`
+	Upstream              string        `json:"upstream"`
+	UpstreamProxy         string        `json:"upstream_proxy,omitempty"`
+	UptimeSec             int64         `json:"uptime_sec"`
+	GzipLevel             int           `json:"gzip_level"`
+	GzipMinBytes          int           `json:"gzip_min_bytes"`
+	BlockTelemetry        bool          `json:"block_telemetry"`
+	OffloadMedia          bool          `json:"offload_media"`
+	OffloadKeepTurns      int           `json:"offload_keep_turns"`
+	TierOverrides         TierOverrides `json:"tier_overrides,omitzero"`
+	RequestsTotal         uint64        `json:"requests_total"`
+	RequestsCompressed    uint64        `json:"requests_compressed"`
+	RawUploadBytes        uint64        `json:"raw_upload_bytes"`
+	SentUploadBytes       uint64        `json:"sent_upload_bytes"`
+	SavedGzipBytes        uint64        `json:"saved_gzip_bytes"`
+	CompressionRatio      float64       `json:"compression_ratio"`
+	MediaOffloadRequests  uint64        `json:"media_offload_requests"`
+	MediaOffloadItems     uint64        `json:"media_offload_items"`
+	SavedOffloadBytes     uint64        `json:"saved_offload_bytes"`
+	TierRewriteRequests   uint64        `json:"tier_rewrite_requests"`
+	TelemetryBlockedCount uint64        `json:"telemetry_blocked_count"`
+	ConnectTunnelsTotal   uint64        `json:"connect_tunnels_total"`
 }
 
 type serverStats struct {
-	startedAt          time.Time
-	requestsTotal      atomic.Uint64
-	requestsCompressed atomic.Uint64
-	rawUploadBytes     atomic.Uint64
-	sentUploadBytes    atomic.Uint64
-	offloadRequests    atomic.Uint64
-	offloadItems       atomic.Uint64
-	offloadSavedBytes  atomic.Uint64
-	telemetryBlocked   atomic.Uint64
-	connectTunnels     atomic.Uint64
+	startedAt           time.Time
+	requestsTotal       atomic.Uint64
+	requestsCompressed  atomic.Uint64
+	rawUploadBytes      atomic.Uint64
+	sentUploadBytes     atomic.Uint64
+	offloadRequests     atomic.Uint64
+	offloadItems        atomic.Uint64
+	offloadSavedBytes   atomic.Uint64
+	tierRewriteRequests atomic.Uint64
+	telemetryBlocked    atomic.Uint64
+	connectTunnels      atomic.Uint64
 }
 
 type Server struct {
@@ -257,6 +261,7 @@ func (s *Server) Stats() Snapshot {
 		BlockTelemetry:        s.cfg.BlockTelemetry,
 		OffloadMedia:          s.cfg.OffloadMedia,
 		OffloadKeepTurns:      s.cfg.OffloadKeepTurns,
+		TierOverrides:         s.cfg.TierOverrides,
 		RequestsTotal:         s.stats.requestsTotal.Load(),
 		RequestsCompressed:    s.stats.requestsCompressed.Load(),
 		RawUploadBytes:        raw,
@@ -266,6 +271,7 @@ func (s *Server) Stats() Snapshot {
 		MediaOffloadRequests:  s.stats.offloadRequests.Load(),
 		MediaOffloadItems:     s.stats.offloadItems.Load(),
 		SavedOffloadBytes:     s.stats.offloadSavedBytes.Load(),
+		TierRewriteRequests:   s.stats.tierRewriteRequests.Load(),
 		TelemetryBlockedCount: s.stats.telemetryBlocked.Load(),
 		ConnectTunnelsTotal:   s.stats.connectTunnels.Load(),
 	}
@@ -428,7 +434,73 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 	}
 
 	defer resp.Body.Close()
+	if s.cfg.TierOverrides.Enabled() && resp.StatusCode == http.StatusOK && IsFetchAvailableModelsPath(r.URL.Path) {
+		s.writeTierRewrittenResponse(w, resp)
+		return
+	}
 	writeStreamingResponse(w, resp)
+}
+
+func (s *Server) writeTierRewrittenResponse(w http.ResponseWriter, resp *http.Response) {
+	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if ce != "" && ce != "identity" && ce != "gzip" {
+		writeStreamingResponse(w, resp)
+		return
+	}
+	if resp.ContentLength > DefaultTierMaxResponseBody {
+		writeStreamingResponse(w, resp)
+		return
+	}
+
+	var buf bytes.Buffer
+	if resp.ContentLength > 0 {
+		buf.Grow(int(min(resp.ContentLength, 1<<20)) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(resp.Body, DefaultTierMaxResponseBody+1)); err != nil {
+		http.Error(w, "upstream response read failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if int64(buf.Len()) > DefaultTierMaxResponseBody {
+		respCopy := *resp
+		respCopy.Body = io.NopCloser(io.MultiReader(bytes.NewReader(buf.Bytes()), resp.Body))
+		writeStreamingResponse(w, &respCopy)
+		return
+	}
+
+	raw := buf.Bytes()
+	plain := raw
+	canRewrite := true
+	if ce == "gzip" {
+		decoded, err := gunzipWithLimit(raw, DefaultTierMaxResponseBody)
+		if err != nil {
+			canRewrite = false
+		} else {
+			plain = decoded
+		}
+	}
+
+	var res TierRewriteResult
+	if canRewrite {
+		res = RewriteFetchAvailableModels(plain, s.cfg.TierOverrides)
+	}
+
+	dstHdr := w.Header()
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			dstHdr.Add(k, v)
+		}
+	}
+	stripHopByHopHeaders(dstHdr)
+
+	out := raw
+	if res.Rewritten {
+		s.stats.tierRewriteRequests.Add(1)
+		dstHdr.Del("Content-Encoding")
+		out = res.Body
+	}
+	dstHdr.Set("Content-Length", strconv.Itoa(len(out)))
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(out)
 }
 
 func (s *Server) tryOffloadRequestBody(w http.ResponseWriter, r *http.Request) (io.ReadCloser, int64, error) {

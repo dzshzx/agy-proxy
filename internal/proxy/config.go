@@ -42,6 +42,7 @@ type Config struct {
 	OffloadMinBytes   int
 	OffloadTurnBudget int
 	OffloadMaxBody    int
+	TierOverrides     TierOverrides
 	LogRequests       bool
 	DialTimeout       time.Duration
 }
@@ -241,6 +242,7 @@ func (c *Config) Validate(actualListenAddr string) error {
 	if c.UpstreamProxyURL != nil && actualListenAddr != "" && SameLoopbackEndpoint(c.UpstreamProxyURL.Host, actualListenAddr) {
 		c.UpstreamProxyURL = nil
 	}
+	c.TierOverrides = c.TierOverrides.Normalized()
 	return nil
 }
 

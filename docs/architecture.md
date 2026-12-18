@@ -37,6 +37,14 @@ When `--offload-media` is enabled on `:generateContent` and `:streamGenerateCont
 - Once a new user turn begins, completed prior turns' `inlineData` payloads >= `--offload-min-bytes` (both direct `part.inlineData` and `functionResponse.parts[].inlineData`) are replaced with a short text note instructing the model to call `read_file` again if raw inspection is needed.
 - Untouched JSON subtrees remain verbatim `json.RawMessage` slices so rewritten bytes stay deterministic across subsequent turns, keeping `thoughtSignature` verification intact and re-stabilizing server-side prefix KV cache hits on both Gemini and Claude models.
 
+## Subagent tier model overrides
+
+When any of `--tier-pro`, `--tier-flash`, or `--tier-flash-lite` (or `AGY_PROXY_TIER_*`) is configured, `agy-proxy` inspects HTTP `200` responses from `/v1internal:fetchAvailableModels` (transparently handling both plain and gzip-encoded responses up to 16 MiB):
+
+- Only model IDs already present in the response's `models` catalog are applied; unknown or retired IDs are ignored so subagent tier resolution never breaks.
+- Valid configured IDs are prepended to the corresponding `tieredModelIds` array (`pro`, `flash`, `flashLite`) in order, and the server's original entries remain behind them as deduplicated fallbacks.
+- When no tier flags are configured (the default), `:fetchAvailableModels` responses stream through untouched.
+
 ## Benchmarks
 
 Measured on a 4.43 MiB multi-turn source-code JSON payload and a 15.0 MiB mixed JSON and video Base64 payload on Linux `amd64` (Intel i5-13600KF, Go standard library):
@@ -54,4 +62,4 @@ The stripped static binary is ~7.3 MiB (~3.1 MiB `.tar.gz`) with zero external d
 
 ## Compliance and privacy
 
-- **Lossless default transport**: With default settings (`--offload-media=false`), `agy-proxy` applies standard RFC 9110 `Content-Encoding: gzip` without modifying JSON payloads, headers, or credentials.
+- **Lossless default transport**: With default settings (`--offload-media=false` and empty `--tier-*`), `agy-proxy` applies standard RFC 9110 `Content-Encoding: gzip` without modifying JSON payloads, headers, or credentials.

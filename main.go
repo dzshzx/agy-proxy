@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -105,6 +106,9 @@ Common Proxy Flags (also configurable via AGY_PROXY_* env vars):
   --offload-media BOOL       Strip historical inlineData (video/image/audio) from completed turns (default false; AGY_PROXY_OFFLOAD_MEDIA)
   --offload-keep-turns INT   Active user turns to keep inline media intact (default %d; AGY_PROXY_OFFLOAD_KEEP_TURNS)
   --offload-min-bytes INT    Minimum base64 size to offload (default %d; AGY_PROXY_OFFLOAD_MIN_BYTES)
+  --tier-pro IDS             Comma-separated model IDs prepended to tieredModelIds.pro (AGY_PROXY_TIER_PRO)
+  --tier-flash IDS           Comma-separated model IDs prepended to tieredModelIds.flash (AGY_PROXY_TIER_FLASH)
+  --tier-flash-lite IDS      Comma-separated model IDs prepended to tieredModelIds.flashLite (AGY_PROXY_TIER_FLASH_LITE)
   --log-requests BOOL        Log per-request compression stats to stderr (default false; AGY_PROXY_LOG_REQUESTS)
 `, proxy.Version, proxy.DefaultServeAddr, proxy.DefaultServeAddr, proxy.DefaultCloudCodeUpstream,
 		proxy.DefaultGzipMinBytes, proxy.DefaultOffloadKeepTurns, proxy.DefaultOffloadMinBytes)
@@ -137,6 +141,9 @@ type proxyFlags struct {
 	offloadKeepTurns  int
 	offloadMinBytes   int
 	offloadTurnBudget int
+	tierPro           string
+	tierFlash         string
+	tierFlashLite     string
 	logRequests       bool
 }
 
@@ -155,6 +162,9 @@ func registerProxyFlags(fs *flag.FlagSet) *proxyFlags {
 	fs.IntVar(&pf.offloadKeepTurns, "offload-keep-turns", envInt("AGY_PROXY_OFFLOAD_KEEP_TURNS", def.OffloadKeepTurns), "active user turns to keep inline media")
 	fs.IntVar(&pf.offloadMinBytes, "offload-min-bytes", envInt("AGY_PROXY_OFFLOAD_MIN_BYTES", def.OffloadMinBytes), "minimum base64 bytes to offload")
 	fs.IntVar(&pf.offloadTurnBudget, "offload-turn-budget", envInt("AGY_PROXY_OFFLOAD_TURN_BUDGET", def.OffloadTurnBudget), "max base64 media bytes within active turns")
+	fs.StringVar(&pf.tierPro, "tier-pro", envString("AGY_PROXY_TIER_PRO", ""), "comma-separated model IDs prepended to tieredModelIds.pro")
+	fs.StringVar(&pf.tierFlash, "tier-flash", envString("AGY_PROXY_TIER_FLASH", ""), "comma-separated model IDs prepended to tieredModelIds.flash")
+	fs.StringVar(&pf.tierFlashLite, "tier-flash-lite", envString("AGY_PROXY_TIER_FLASH_LITE", ""), "comma-separated model IDs prepended to tieredModelIds.flashLite")
 	fs.BoolVar(&pf.logRequests, "log-requests", envBool("AGY_PROXY_LOG_REQUESTS", false), "log per-request compression metrics")
 	return pf
 }
@@ -185,6 +195,11 @@ func (pf *proxyFlags) toConfig(listenAddr string) (proxy.Config, error) {
 	cfg.OffloadKeepTurns = pf.offloadKeepTurns
 	cfg.OffloadMinBytes = pf.offloadMinBytes
 	cfg.OffloadTurnBudget = pf.offloadTurnBudget
+	cfg.TierOverrides = proxy.TierOverrides{
+		Pro:       proxy.ParseTierModelList(pf.tierPro),
+		Flash:     proxy.ParseTierModelList(pf.tierFlash),
+		FlashLite: proxy.ParseTierModelList(pf.tierFlashLite),
+	}
 	cfg.LogRequests = pf.logRequests
 	return cfg, nil
 }
@@ -212,8 +227,9 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 
 	st := srv.Stats()
 	upProxyDesc := cmp.Or(st.UpstreamProxy, "direct")
-	logger.Printf("listening on %s -> %s (upstream_proxy=%s, gzip_level=%d, min_bytes=%d, block_telemetry=%v, offload_media=%v)",
-		srv.URL(), cfg.UpstreamURL.Redacted(), upProxyDesc, cfg.GzipLevel, cfg.GzipMinBytes, cfg.BlockTelemetry, cfg.OffloadMedia)
+	tierDesc := cmp.Or(st.TierOverrides.Summary(), "none")
+	logger.Printf("listening on %s -> %s (upstream_proxy=%s, gzip_level=%d, min_bytes=%d, block_telemetry=%v, offload_media=%v, tier_overrides=%s)",
+		srv.URL(), cfg.UpstreamURL.Redacted(), upProxyDesc, cfg.GzipLevel, cfg.GzipMinBytes, cfg.BlockTelemetry, cfg.OffloadMedia, tierDesc)
 	fmt.Fprintf(stdout, "%s\n", srv.URL())
 
 	sigCh := make(chan os.Signal, 2)
@@ -223,11 +239,11 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 
 	st = srv.Stats()
 	srv.Close()
-	logger.Printf("shutdown: requests=%d compressed=%d raw=%s sent=%s saved_gzip=%s saved_offload=%s telemetry_blocked=%d",
+	logger.Printf("shutdown: requests=%d compressed=%d raw=%s sent=%s saved_gzip=%s saved_offload=%s tier_rewrites=%d telemetry_blocked=%d",
 		st.RequestsTotal, st.RequestsCompressed,
 		formatBytes(st.RawUploadBytes), formatBytes(st.SentUploadBytes),
 		formatBytes(st.SavedGzipBytes), formatBytes(st.SavedOffloadBytes),
-		st.TelemetryBlockedCount)
+		st.TierRewriteRequests, st.TelemetryBlockedCount)
 	return 0
 }
 
@@ -411,6 +427,16 @@ func probeDaemonCompatible(addr string, want proxy.Config) (string, proxy.Snapsh
 		return "", snap, false
 	}
 	if _, ok := os.LookupEnv("AGY_PROXY_OFFLOAD_KEEP_TURNS"); ok && snap.OffloadKeepTurns != want.OffloadKeepTurns {
+		return "", snap, false
+	}
+	wantTiers := want.TierOverrides.Normalized()
+	if _, ok := os.LookupEnv("AGY_PROXY_TIER_PRO"); ok && !slices.Equal(snap.TierOverrides.Pro, wantTiers.Pro) {
+		return "", snap, false
+	}
+	if _, ok := os.LookupEnv("AGY_PROXY_TIER_FLASH"); ok && !slices.Equal(snap.TierOverrides.Flash, wantTiers.Flash) {
+		return "", snap, false
+	}
+	if _, ok := os.LookupEnv("AGY_PROXY_TIER_FLASH_LITE"); ok && !slices.Equal(snap.TierOverrides.FlashLite, wantTiers.FlashLite) {
 		return "", snap, false
 	}
 	if _, ok := os.LookupEnv("AGY_PROXY_UPSTREAM_PROXY"); ok {
@@ -604,6 +630,10 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	if st.OffloadMedia || st.SavedOffloadBytes > 0 {
 		fmt.Fprintf(stdout, "  Media Offloaded:    %d items across %d requests (saved %s before gzip)\n",
 			st.MediaOffloadItems, st.MediaOffloadRequests, formatBytes(st.SavedOffloadBytes))
+	}
+	if st.TierOverrides.Enabled() || st.TierRewriteRequests > 0 {
+		fmt.Fprintf(stdout, "  Tier Overrides:     %s (%d fetchAvailableModels responses rewritten)\n",
+			cmp.Or(st.TierOverrides.Summary(), "none"), st.TierRewriteRequests)
 	}
 	fmt.Fprintf(stdout, "  Telemetry Blocked:  %d connections (%d passthrough CONNECT tunnels)\n",
 		st.TelemetryBlockedCount, st.ConnectTunnelsTotal)
