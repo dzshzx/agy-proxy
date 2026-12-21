@@ -22,41 +22,38 @@ func ResolveVersion(injected string, info *debug.BuildInfo) string {
 	if v := normalizeVersion(injected); v != "" && v != "dev" {
 		return v
 	}
-	if info != nil {
-		if v := normalizeVersion(info.Main.Version); v != "" && v != "(devel)" {
-			return v
-		}
-		var rev, revTime string
-		var modified bool
-		for _, s := range info.Settings {
-			switch s.Key {
-			case "vcs.revision":
-				rev = strings.TrimSpace(s.Value)
-			case "vcs.time":
-				revTime = strings.TrimSpace(s.Value)
-			case "vcs.modified":
-				modified = s.Value == "true"
-			}
-		}
-		if rev != "" {
-			short := rev
-			if len(short) > 7 {
-				short = short[:7]
-			}
-			var b strings.Builder
-			b.WriteString("dev+")
-			if t, err := time.Parse(time.RFC3339, revTime); err == nil {
-				b.WriteString(t.UTC().Format("20060102"))
-				b.WriteByte('-')
-			}
-			b.WriteString(short)
-			if modified {
-				b.WriteString("-dirty")
-			}
-			return b.String()
+	if info == nil {
+		return "dev"
+	}
+	if v := normalizeVersion(info.Main.Version); v != "" && v != "(devel)" {
+		return v
+	}
+	var rev, revTime string
+	var modified bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = strings.TrimSpace(s.Value)
+		case "vcs.time":
+			revTime = strings.TrimSpace(s.Value)
+		case "vcs.modified":
+			modified = s.Value == "true"
 		}
 	}
-	return "dev"
+	if rev == "" {
+		return "dev"
+	}
+	var b strings.Builder
+	b.WriteString("dev+")
+	if t, err := time.Parse(time.RFC3339, revTime); err == nil {
+		b.WriteString(t.UTC().Format("20060102"))
+		b.WriteByte('-')
+	}
+	b.WriteString(rev[:min(len(rev), 7)])
+	if modified {
+		b.WriteString("-dirty")
+	}
+	return b.String()
 }
 
 func normalizeVersion(raw string) string {

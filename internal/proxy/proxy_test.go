@@ -1345,7 +1345,6 @@ func TestHTTP2PingEvictsBlackholedIdleConnection(t *testing.T) {
 
 	var dialMu sync.Mutex
 	var firstConn *blackholeConn
-	var dialCount int
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	srv.SetTransportDialContextForTest(func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c, err := dialer.DialContext(ctx, network, addr)
@@ -1353,14 +1352,12 @@ func TestHTTP2PingEvictsBlackholedIdleConnection(t *testing.T) {
 			return nil, err
 		}
 		dialMu.Lock()
-		dialCount++
-		n := dialCount
-		bc := newBlackholeConn(c)
-		if n == 1 {
-			firstConn = bc
+		defer dialMu.Unlock()
+		if firstConn == nil {
+			firstConn = newBlackholeConn(c)
+			return firstConn, nil
 		}
-		dialMu.Unlock()
-		return bc, nil
+		return c, nil
 	})
 
 	doReq := func() {
