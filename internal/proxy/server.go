@@ -20,8 +20,6 @@ import (
 	"time"
 )
 
-var Version = "0.1.0"
-
 const (
 	defaultHTTP2SendPingTimeout = 30 * time.Second
 	defaultHTTP2PingTimeout     = 15 * time.Second
