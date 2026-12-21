@@ -22,6 +22,11 @@ import (
 
 var Version = "0.1.0"
 
+const (
+	defaultHTTP2SendPingTimeout = 30 * time.Second
+	defaultHTTP2PingTimeout     = 15 * time.Second
+)
+
 var errSSEIdleTimeout = errors.New("sse stream idle timeout")
 
 var hopByHopHeaders = []string{
@@ -140,6 +145,10 @@ func Start(cfg Config, logger *log.Logger) (*Server, error) {
 		TLSHandshakeTimeout:   cfg.DialTimeout,
 		ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: defaultHTTP2SendPingTimeout,
+			PingTimeout:     defaultHTTP2PingTimeout,
+		},
 	}
 
 	fwdTr := tr

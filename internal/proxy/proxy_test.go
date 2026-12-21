@@ -1253,3 +1253,155 @@ func TestSetTransportTLSConfigSyncsForwardTransport(t *testing.T) {
 		t.Fatalf("expected 502 after clearing TLS config on forwardTransport, got %d", rec2.Code)
 	}
 }
+
+func TestHTTP2PingKeepaliveConfig(t *testing.T) {
+	for _, hdrTimeout := range []time.Duration{0, 100 * time.Millisecond} {
+		srv := startTestProxy(t, func(c *proxy.Config) {
+			c.ResponseHeaderTimeout = hdrTimeout
+		}, "http://127.0.0.1:1")
+
+		primary, forward := srv.HTTP2ConfigForTest()
+		for _, tc := range []struct {
+			name string
+			cfg  http.HTTP2Config
+		}{
+			{"primary", primary},
+			{"forward", forward},
+		} {
+			if tc.cfg.SendPingTimeout != 30*time.Second || tc.cfg.PingTimeout != 15*time.Second {
+				t.Fatalf("hdrTimeout=%s %s HTTP2 config mismatch: sendPing=%s pingTimeout=%s",
+					hdrTimeout, tc.name, tc.cfg.SendPingTimeout, tc.cfg.PingTimeout)
+			}
+		}
+	}
+}
+
+type blackholeConn struct {
+	net.Conn
+	blackholed atomic.Bool
+	closed     chan struct{}
+	closeOnce  sync.Once
+}
+
+func newBlackholeConn(c net.Conn) *blackholeConn {
+	return &blackholeConn{
+		Conn:   c,
+		closed: make(chan struct{}),
+	}
+}
+
+func (b *blackholeConn) Read(p []byte) (int, error) {
+	if b.blackholed.Load() {
+		<-b.closed
+		return 0, net.ErrClosed
+	}
+	n, err := b.Conn.Read(p)
+	if b.blackholed.Load() {
+		<-b.closed
+		return 0, net.ErrClosed
+	}
+	return n, err
+}
+
+func (b *blackholeConn) Write(p []byte) (int, error) {
+	if b.blackholed.Load() {
+		// Silently drop outgoing bytes (like a dead NAT/middlebox) until the conn is closed.
+		select {
+		case <-b.closed:
+			return 0, net.ErrClosed
+		default:
+			return len(p), nil
+		}
+	}
+	return b.Conn.Write(p)
+}
+
+func (b *blackholeConn) Close() error {
+	b.closeOnce.Do(func() { close(b.closed) })
+	return b.Conn.Close()
+}
+
+func TestHTTP2PingEvictsBlackholedIdleConnection(t *testing.T) {
+	var remoteMu sync.Mutex
+	var remotes []string
+	var protos []int
+
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteMu.Lock()
+		remotes = append(remotes, r.RemoteAddr)
+		protos = append(protos, r.ProtoMajor)
+		remoteMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	srv := startTestProxy(t, nil, upstream.URL)
+	upstreamTransport := upstream.Client().Transport.(*http.Transport)
+	srv.SetTransportTLSConfigForTest(upstreamTransport.TLSClientConfig.Clone())
+	srv.SetHTTP2PingTimeoutsForTest(40*time.Millisecond, 60*time.Millisecond)
+
+	var dialMu sync.Mutex
+	var firstConn *blackholeConn
+	var dialCount int
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	srv.SetTransportDialContextForTest(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		dialMu.Lock()
+		dialCount++
+		n := dialCount
+		bc := newBlackholeConn(c)
+		if n == 1 {
+			firstConn = bc
+		}
+		dialMu.Unlock()
+		return bc, nil
+	})
+
+	doReq := func() {
+		t.Helper()
+		resp, err := http.Get(srv.URL() + "/v1internal:fetchAvailableModels")
+		if err != nil {
+			t.Fatalf("proxy GET failed: %v", err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != "OK" {
+			t.Fatalf("unexpected response: status=%d body=%q err=%v", resp.StatusCode, string(body), readErr)
+		}
+	}
+
+	// Request 1 establishes the pooled HTTP/2 connection.
+	doReq()
+	dialMu.Lock()
+	bc := firstConn
+	dialMu.Unlock()
+	if bc == nil {
+		t.Fatal("expected first connection to be dialed")
+	}
+
+	// Simulate a silent middlebox drop without TCP FIN/RST; HTTP/2 PING health check must close it.
+	bc.blackholed.Store(true)
+	select {
+	case <-bc.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected HTTP/2 PING health check to close blackholed idle connection")
+	}
+
+	// Request 2 must recover cleanly on a fresh HTTP/2 connection.
+	doReq()
+
+	remoteMu.Lock()
+	defer remoteMu.Unlock()
+	if len(protos) != 2 || protos[0] != 2 || protos[1] != 2 {
+		t.Fatalf("expected two HTTP/2 requests, got protos=%v", protos)
+	}
+	if remotes[0] == "" || remotes[1] == "" || remotes[0] == remotes[1] {
+		t.Fatalf("expected second request to use a new connection after PING eviction, got remotes=%v", remotes)
+	}
+}
