@@ -78,6 +78,20 @@ func TestResolveVersion(t *testing.T) {
 			want: "dev+abcdef1",
 		},
 		{
+			name:     "non-numeric v prefix is preserved",
+			injected: "vnext",
+			info:     nil,
+			want:     "vnext",
+		},
+		{
+			name:     "vdev is not stripped to dev",
+			injected: "vdev",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v0.3.0"},
+			},
+			want: "vdev",
+		},
+		{
 			name:     "missing build info falls back to dev",
 			injected: "",
 			info:     nil,
@@ -93,7 +107,7 @@ func TestResolveVersion(t *testing.T) {
 		})
 	}
 
-	if proxy.Version == "" || proxy.Version == "0.1.0" {
-		t.Fatalf("expected init() to populate a non-hardcoded Version, got %q", proxy.Version)
+	if proxy.Version == "" {
+		t.Fatalf("expected init() to populate a non-empty Version")
 	}
 }

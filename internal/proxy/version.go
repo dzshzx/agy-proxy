@@ -58,7 +58,7 @@ func ResolveVersion(injected string, info *debug.BuildInfo) string {
 
 func normalizeVersion(raw string) string {
 	v := strings.TrimSpace(raw)
-	if strings.HasPrefix(v, "v") && len(v) > 1 {
+	if len(v) > 1 && v[0] == 'v' && v[1] >= '0' && v[1] <= '9' {
 		v = v[1:]
 	}
 	return v
