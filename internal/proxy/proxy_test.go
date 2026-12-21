@@ -1402,3 +1402,29 @@ func TestHTTP2PingEvictsBlackholedIdleConnection(t *testing.T) {
 		t.Fatalf("expected second request to use a new connection after PING eviction, got remotes=%v", remotes)
 	}
 }
+
+func TestSetTransportTLSConfigPreservesHTTP2NextProtosWhenForwardCloned(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Upstream-Proto-Major", strconv.Itoa(r.ProtoMajor))
+		w.WriteHeader(http.StatusOK)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	srv := startTestProxy(t, func(cfg *proxy.Config) {
+		cfg.ResponseHeaderTimeout = 5 * time.Second
+	}, upstream.URL)
+	clientTLS := upstream.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	clientTLS.NextProtos = nil
+	srv.SetTransportTLSConfigForTest(clientTLS)
+
+	resp, err := http.Get(srv.URL() + "/v1internal:streamGenerateContent")
+	if err != nil {
+		t.Fatalf("proxy request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("X-Upstream-Proto-Major"); got != "2" {
+		t.Fatalf("expected primary transport to retain HTTP/2 ALPN after SetTransportTLSConfigForTest, got proto major %q", got)
+	}
+}

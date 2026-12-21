@@ -20,8 +20,16 @@ func (s *Server) forEachTransport(fn func(*http.Transport)) {
 // SetTransportTLSConfigForTest overrides the outbound transport TLS configuration in tests.
 func (s *Server) SetTransportTLSConfigForTest(cfg *tls.Config) {
 	s.forEachTransport(func(tr *http.Transport) {
+		var prevNextProtos []string
+		if tr.TLSClientConfig != nil && len(tr.TLSClientConfig.NextProtos) > 0 {
+			prevNextProtos = append([]string(nil), tr.TLSClientConfig.NextProtos...)
+		}
 		if cfg != nil {
-			tr.TLSClientConfig = cfg.Clone()
+			cloned := cfg.Clone()
+			if len(cloned.NextProtos) == 0 && len(prevNextProtos) > 0 {
+				cloned.NextProtos = prevNextProtos
+			}
+			tr.TLSClientConfig = cloned
 		} else {
 			tr.TLSClientConfig = nil
 		}
