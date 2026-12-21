@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dzshzx/agy-proxy/internal/proxy"
 )
@@ -388,5 +389,108 @@ func TestInternalDoubleDashNoHijackWildcardDaemonAndShimGuards(t *testing.T) {
 	}
 	if c := runMain([]string{"agy-proxy", "unwrap", "--shim-dir", guardDir}, &out, &errBuf); c == 0 {
 		t.Fatal("unwrap should refuse to delete non-shim file")
+	}
+}
+
+func TestStreamTimeoutEnvParsingAndDaemonReuse(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	t.Cleanup(upstream.Close)
+
+	daemon, _ := startTestDaemonWithFakeAgy(t, upstream.URL, func(cfg *proxy.Config) {
+		cfg.ResponseHeaderTimeout = 120 * time.Millisecond
+		cfg.SSEIdleTimeout = 250 * time.Millisecond
+	})
+
+	var out, errBuf bytes.Buffer
+	if code := runMain([]string{"agy-proxy", "status", "--addr", daemon.Addr()}, &out, &errBuf); code != 0 {
+		t.Fatalf("status failed: %s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Stream Timeouts:") ||
+		!strings.Contains(out.String(), "response_header=120ms") ||
+		!strings.Contains(out.String(), "sse_idle=250ms") {
+		t.Fatalf("expected Stream Timeouts in status output, got:\n%s", out.String())
+	}
+
+	// Default zero status omits *_ms fields in JSON output.
+	zeroCfg := proxy.DefaultConfig()
+	zeroCfg.ListenAddr = "127.0.0.1:0"
+	zeroSrv, err := proxy.Start(zeroCfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroSrv.Close()
+	out.Reset()
+	if code := runMain([]string{"agy-proxy", "status", "--addr", zeroSrv.Addr(), "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("zero status --json failed: %s", errBuf.String())
+	}
+	if strings.Contains(out.String(), "response_header_timeout_ms") || strings.Contains(out.String(), "sse_idle_timeout_ms") {
+		t.Fatalf("expected zero timeout *_ms fields omitted from JSON, got: %s", out.String())
+	}
+
+	// Invalid / negative duration env vars fail fast in serve.
+	for _, badEnv := range []string{"not-a-duration", "-5s"} {
+		t.Setenv("AGY_PROXY_RESPONSE_HEADER_TIMEOUT", badEnv)
+		errBuf.Reset()
+		if code := runMain([]string{"agy-proxy", "serve", "--listen", "127.0.0.1:0"}, &out, &errBuf); code != 2 {
+			t.Fatalf("expected exit 2 for AGY_PROXY_RESPONSE_HEADER_TIMEOUT=%q, got %d (%s)", badEnv, code, errBuf.String())
+		}
+	}
+	_ = os.Unsetenv("AGY_PROXY_RESPONSE_HEADER_TIMEOUT")
+	t.Setenv("AGY_PROXY_SSE_IDLE_TIMEOUT", "-10ms")
+	errBuf.Reset()
+	if code := runMain([]string{"agy-proxy", "serve", "--listen", "127.0.0.1:0"}, &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 for negative AGY_PROXY_SSE_IDLE_TIMEOUT, got %d (%s)", code, errBuf.String())
+	}
+	_ = os.Unsetenv("AGY_PROXY_SSE_IDLE_TIMEOUT")
+
+	// Without AGY_PROXY_* timeout env vars, wrapper reuses the running daemon.
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("daemon reuse without timeout env failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal == 0 {
+		t.Fatal("expected wrapper to reuse daemon when timeout env vars are unset")
+	}
+
+	// Matching AGY_PROXY_RESPONSE_HEADER_TIMEOUT and AGY_PROXY_SSE_IDLE_TIMEOUT reuse the daemon.
+	prevReqs := daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_RESPONSE_HEADER_TIMEOUT", "120ms")
+	t.Setenv("AGY_PROXY_SSE_IDLE_TIMEOUT", "250ms")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("matching timeout env exec failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal <= prevReqs {
+		t.Fatal("expected matching timeout env vars to reuse daemon")
+	}
+
+	// Mismatched AGY_PROXY_RESPONSE_HEADER_TIMEOUT bypasses daemon.
+	prevReqs = daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_RESPONSE_HEADER_TIMEOUT", "90ms")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("mismatched header timeout env exec failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal != prevReqs {
+		t.Fatal("expected mismatched AGY_PROXY_RESPONSE_HEADER_TIMEOUT to bypass daemon")
+	}
+
+	// Mismatched AGY_PROXY_SSE_IDLE_TIMEOUT bypasses daemon.
+	prevReqs = daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_RESPONSE_HEADER_TIMEOUT", "120ms")
+	t.Setenv("AGY_PROXY_SSE_IDLE_TIMEOUT", "500ms")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("mismatched sse idle timeout env exec failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal != prevReqs {
+		t.Fatal("expected mismatched AGY_PROXY_SSE_IDLE_TIMEOUT to bypass daemon")
 	}
 }

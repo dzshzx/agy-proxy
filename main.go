@@ -109,6 +109,9 @@ Common Proxy Flags (also configurable via AGY_PROXY_* env vars):
   --tier-pro IDS             Comma-separated model IDs prepended to tieredModelIds.pro (default empty; AGY_PROXY_TIER_PRO)
   --tier-flash IDS           Comma-separated model IDs prepended to tieredModelIds.flash (default empty; AGY_PROXY_TIER_FLASH)
   --tier-flash-lite IDS      Comma-separated model IDs prepended to tieredModelIds.flashLite (default empty; AGY_PROXY_TIER_FLASH_LITE)
+  --response-header-timeout DUR
+                             Max wait for upstream response headers, e.g. 90s (default 0, disabled; AGY_PROXY_RESPONSE_HEADER_TIMEOUT)
+  --sse-idle-timeout DUR     Max idle gap between SSE chunks, e.g. 120s (default 0, disabled; AGY_PROXY_SSE_IDLE_TIMEOUT)
   --log-requests BOOL        Log per-request compression stats to stderr (default false; AGY_PROXY_LOG_REQUESTS)
 `, proxy.Version, proxy.DefaultServeAddr, proxy.DefaultServeAddr, proxy.DefaultCloudCodeUpstream,
 		proxy.DefaultGzipMinBytes, proxy.DefaultOffloadKeepTurns, proxy.DefaultOffloadMinBytes)
@@ -132,19 +135,21 @@ func (f *optionalStringFlag) Set(s string) error {
 }
 
 type proxyFlags struct {
-	upstream          string
-	upstreamProxy     optionalStringFlag
-	gzipLevel         int
-	gzipMinBytes      int
-	blockTelemetry    bool
-	offloadMedia      bool
-	offloadKeepTurns  int
-	offloadMinBytes   int
-	offloadTurnBudget int
-	tierPro           string
-	tierFlash         string
-	tierFlashLite     string
-	logRequests       bool
+	upstream              string
+	upstreamProxy         optionalStringFlag
+	gzipLevel             int
+	gzipMinBytes          int
+	blockTelemetry        bool
+	offloadMedia          bool
+	offloadKeepTurns      int
+	offloadMinBytes       int
+	offloadTurnBudget     int
+	tierPro               string
+	tierFlash             string
+	tierFlashLite         string
+	responseHeaderTimeout string
+	sseIdleTimeout        string
+	logRequests           bool
 }
 
 func registerProxyFlags(fs *flag.FlagSet) *proxyFlags {
@@ -165,6 +170,8 @@ func registerProxyFlags(fs *flag.FlagSet) *proxyFlags {
 	fs.StringVar(&pf.tierPro, "tier-pro", envString("AGY_PROXY_TIER_PRO", ""), "comma-separated model IDs prepended to tieredModelIds.pro")
 	fs.StringVar(&pf.tierFlash, "tier-flash", envString("AGY_PROXY_TIER_FLASH", ""), "comma-separated model IDs prepended to tieredModelIds.flash")
 	fs.StringVar(&pf.tierFlashLite, "tier-flash-lite", envString("AGY_PROXY_TIER_FLASH_LITE", ""), "comma-separated model IDs prepended to tieredModelIds.flashLite")
+	fs.StringVar(&pf.responseHeaderTimeout, "response-header-timeout", envString("AGY_PROXY_RESPONSE_HEADER_TIMEOUT", "0"), "max wait for upstream response headers (0 disables)")
+	fs.StringVar(&pf.sseIdleTimeout, "sse-idle-timeout", envString("AGY_PROXY_SSE_IDLE_TIMEOUT", "0"), "max idle gap between SSE response chunks (0 disables)")
 	fs.BoolVar(&pf.logRequests, "log-requests", envBool("AGY_PROXY_LOG_REQUESTS", false), "log per-request compression metrics")
 	return pf
 }
@@ -200,8 +207,33 @@ func (pf *proxyFlags) toConfig(listenAddr string) (proxy.Config, error) {
 		Flash:     proxy.ParseTierModelList(pf.tierFlash),
 		FlashLite: proxy.ParseTierModelList(pf.tierFlashLite),
 	}
+	respHdrTimeout, err := parseDurationFlag("response-header-timeout", pf.responseHeaderTimeout)
+	if err != nil {
+		return cfg, err
+	}
+	sseIdleTimeout, err := parseDurationFlag("sse-idle-timeout", pf.sseIdleTimeout)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.ResponseHeaderTimeout = respHdrTimeout
+	cfg.SSEIdleTimeout = sseIdleTimeout
 	cfg.LogRequests = pf.logRequests
 	return cfg, nil
+}
+
+func parseDurationFlag(name, raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: %w", name, raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s %s must be >= 0", name, d)
+	}
+	return d, nil
 }
 
 func cmdServe(args []string, stdout, stderr io.Writer) int {
@@ -228,8 +260,8 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	st := srv.Stats()
 	upProxyDesc := cmp.Or(st.UpstreamProxy, "direct")
 	tierDesc := cmp.Or(st.TierOverrides.Summary(), "none")
-	logger.Printf("listening on %s -> %s (upstream_proxy=%s, gzip_level=%d, min_bytes=%d, block_telemetry=%v, offload_media=%v, tier_overrides=%s)",
-		srv.URL(), cfg.UpstreamURL.Redacted(), upProxyDesc, cfg.GzipLevel, cfg.GzipMinBytes, cfg.BlockTelemetry, cfg.OffloadMedia, tierDesc)
+	logger.Printf("listening on %s -> %s (upstream_proxy=%s, gzip_level=%d, min_bytes=%d, block_telemetry=%v, offload_media=%v, tier_overrides=%s, response_header_timeout=%s, sse_idle_timeout=%s)",
+		srv.URL(), cfg.UpstreamURL.Redacted(), upProxyDesc, cfg.GzipLevel, cfg.GzipMinBytes, cfg.BlockTelemetry, cfg.OffloadMedia, tierDesc, cfg.ResponseHeaderTimeout, cfg.SSEIdleTimeout)
 	fmt.Fprintf(stdout, "%s\n", srv.URL())
 
 	sigCh := make(chan os.Signal, 2)
@@ -239,11 +271,12 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 
 	st = srv.Stats()
 	srv.Close()
-	logger.Printf("shutdown: requests=%d compressed=%d raw=%s sent=%s saved_gzip=%s saved_offload=%s tier_rewrites=%d telemetry_blocked=%d",
+	logger.Printf("shutdown: requests=%d compressed=%d raw=%s sent=%s saved_gzip=%s saved_offload=%s tier_rewrites=%d telemetry_blocked=%d response_header_timeouts=%d sse_idle_timeouts=%d",
 		st.RequestsTotal, st.RequestsCompressed,
 		formatBytes(st.RawUploadBytes), formatBytes(st.SentUploadBytes),
 		formatBytes(st.SavedGzipBytes), formatBytes(st.SavedOffloadBytes),
-		st.TierRewriteRequests, st.TelemetryBlockedCount)
+		st.TierRewriteRequests, st.TelemetryBlockedCount,
+		st.ResponseHeaderTimeouts, st.SSEIdleTimeouts)
 	return 0
 }
 
@@ -453,6 +486,12 @@ func probeDaemonCompatible(addr string, want proxy.Config) (string, proxy.Snapsh
 			return "", snap, false
 		}
 	}
+	if _, ok := os.LookupEnv("AGY_PROXY_RESPONSE_HEADER_TIMEOUT"); ok && snap.ResponseHeaderTimeoutMs != want.ResponseHeaderTimeout.Milliseconds() {
+		return "", snap, false
+	}
+	if _, ok := os.LookupEnv("AGY_PROXY_SSE_IDLE_TIMEOUT"); ok && snap.SSEIdleTimeoutMs != want.SSEIdleTimeout.Milliseconds() {
+		return "", snap, false
+	}
 	return dialURL, snap, true
 }
 
@@ -639,6 +678,11 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	if st.TierOverrides.Enabled() || st.TierRewriteRequests > 0 {
 		fmt.Fprintf(stdout, "  Tier Overrides:     %s (%d fetchAvailableModels responses rewritten)\n",
 			cmp.Or(st.TierOverrides.Summary(), "none"), st.TierRewriteRequests)
+	}
+	if st.ResponseHeaderTimeoutMs > 0 || st.SSEIdleTimeoutMs > 0 || st.ResponseHeaderTimeouts > 0 || st.SSEIdleTimeouts > 0 {
+		fmt.Fprintf(stdout, "  Stream Timeouts:    response_header=%s (%d timeouts), sse_idle=%s (%d timeouts)\n",
+			time.Duration(st.ResponseHeaderTimeoutMs)*time.Millisecond, st.ResponseHeaderTimeouts,
+			time.Duration(st.SSEIdleTimeoutMs)*time.Millisecond, st.SSEIdleTimeouts)
 	}
 	fmt.Fprintf(stdout, "  Telemetry Blocked:  %d connections (%d passthrough CONNECT tunnels)\n",
 		st.TelemetryBlockedCount, st.ConnectTunnelsTotal)

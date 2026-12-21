@@ -36,6 +36,8 @@ All proxy flags accept a matching `AGY_PROXY_*` environment variable (CLI flags 
 | `--tier-pro` | `AGY_PROXY_TIER_PRO` | empty | Comma-separated model IDs prepended to `tieredModelIds.pro` in `:fetchAvailableModels` responses (cloud fallbacks preserved) |
 | `--tier-flash` | `AGY_PROXY_TIER_FLASH` | empty | Comma-separated model IDs prepended to `tieredModelIds.flash` in `:fetchAvailableModels` responses (cloud fallbacks preserved) |
 | `--tier-flash-lite` | `AGY_PROXY_TIER_FLASH_LITE` | empty | Comma-separated model IDs prepended to `tieredModelIds.flashLite` in `:fetchAvailableModels` responses (cloud fallbacks preserved) |
+| `--response-header-timeout` | `AGY_PROXY_RESPONSE_HEADER_TIMEOUT` | `0` | Maximum wait for upstream response headers as a Go duration (e.g. `90s`; `0` disables) |
+| `--sse-idle-timeout` | `AGY_PROXY_SSE_IDLE_TIMEOUT` | `0` | Maximum idle gap between SSE response chunks as a Go duration (e.g. `120s`; `0` disables) |
 | `--log-requests` | `AGY_PROXY_LOG_REQUESTS` | `false` | Log per-request method, path, status, byte counts, gzip flag, and duration to `stderr` without headers, tokens, or payloads |
 
 Wrapper-only options (applicable to `exec` / default mode):
@@ -49,7 +51,7 @@ Wrapper-only options (applicable to `exec` / default mode):
 
 When running in wrapper mode without `--standalone`, `agy-proxy` probes `/_agy_proxy/status` at `--listen` (80 ms timeout):
 
-- If no behavior-changing CLI flags are passed (`--agy`, `--standalone`, and `--listen` do not block reuse) and any explicitly set compatibility-checked `AGY_PROXY_*` variables (`AGY_PROXY_UPSTREAM`, `AGY_PROXY_UPSTREAM_PROXY`, `AGY_PROXY_GZIP_LEVEL`, `AGY_PROXY_GZIP_MIN_BYTES`, `AGY_PROXY_BLOCK_TELEMETRY`, `AGY_PROXY_OFFLOAD_MEDIA`, `AGY_PROXY_OFFLOAD_KEEP_TURNS`, `AGY_PROXY_TIER_PRO`, `AGY_PROXY_TIER_FLASH`, `AGY_PROXY_TIER_FLASH_LITE`) match the daemon's active configuration, the wrapper reuses the running daemon and inherits its settings.
+- If no behavior-changing CLI flags are passed (`--agy`, `--standalone`, and `--listen` do not block reuse) and any explicitly set compatibility-checked `AGY_PROXY_*` variables (`AGY_PROXY_UPSTREAM`, `AGY_PROXY_UPSTREAM_PROXY`, `AGY_PROXY_GZIP_LEVEL`, `AGY_PROXY_GZIP_MIN_BYTES`, `AGY_PROXY_BLOCK_TELEMETRY`, `AGY_PROXY_OFFLOAD_MEDIA`, `AGY_PROXY_OFFLOAD_KEEP_TURNS`, `AGY_PROXY_TIER_PRO`, `AGY_PROXY_TIER_FLASH`, `AGY_PROXY_TIER_FLASH_LITE`, `AGY_PROXY_RESPONSE_HEADER_TIMEOUT`, `AGY_PROXY_SSE_IDLE_TIMEOUT`) match the daemon's active configuration, the wrapper reuses the running daemon and inherits its settings.
 - If behavior-changing CLI flags are passed, or any of those compatibility-checked variables differs from the daemon (or `AGY_PROXY_STANDALONE=true`), `agy-proxy` spawns an in-process proxy on `127.0.0.1:0` instead. Note that `AGY_PROXY_OFFLOAD_MIN_BYTES`, `AGY_PROXY_OFFLOAD_TURN_BUDGET`, and `AGY_PROXY_LOG_REQUESTS` are not checked during daemon reuse; pass the corresponding CLI flag or `--standalone` to override a running daemon.
 - Wildcard daemon addresses (`:18320`, `0.0.0.0:18320`, `[::]:18320`) are normalized to loopback (`127.0.0.1` / `::1`) when injecting `CLOUD_CODE_URL` and `HTTPS_PROXY` into child processes.
 

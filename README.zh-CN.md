@@ -39,6 +39,7 @@ agy-proxy serve         # 常驻模式（agy-proxy status 查统计）
 - `--block-telemetry`（`true`）：拦截 `play.googleapis.com` 与 ACP 遥测
 - `--offload-media`（`false`）：卸载旧回合 `inlineData`
 - `--tier-pro` / `--tier-flash` / `--tier-flash-lite`（空）：将模型 ID 置顶到对应 `tieredModelIds` 顺位
+- `--response-header-timeout` / `--sse-idle-timeout`（`0`）：单流响应头等待与 SSE 空闲超时（`0` 禁用）
 - `--upstream-proxy`（自动）：外部 `http`/`https`/`socks5` 代理
 
 ## 文档

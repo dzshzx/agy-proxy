@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/textproto"
@@ -22,6 +23,8 @@ import (
 
 var Version = "0.1.0"
 
+var errSSEIdleTimeout = errors.New("sse stream idle timeout")
+
 var hopByHopHeaders = []string{
 	"Connection",
 	"Proxy-Connection",
@@ -35,45 +38,51 @@ var hopByHopHeaders = []string{
 }
 
 type Snapshot struct {
-	Service               string        `json:"service"`
-	Version               string        `json:"version"`
-	PID                   int           `json:"pid"`
-	Listen                string        `json:"listen"`
-	Upstream              string        `json:"upstream"`
-	UpstreamProxy         string        `json:"upstream_proxy,omitempty"`
-	UptimeSec             int64         `json:"uptime_sec"`
-	GzipLevel             int           `json:"gzip_level"`
-	GzipMinBytes          int           `json:"gzip_min_bytes"`
-	BlockTelemetry        bool          `json:"block_telemetry"`
-	OffloadMedia          bool          `json:"offload_media"`
-	OffloadKeepTurns      int           `json:"offload_keep_turns"`
-	TierOverrides         TierOverrides `json:"tier_overrides,omitzero"`
-	RequestsTotal         uint64        `json:"requests_total"`
-	RequestsCompressed    uint64        `json:"requests_compressed"`
-	RawUploadBytes        uint64        `json:"raw_upload_bytes"`
-	SentUploadBytes       uint64        `json:"sent_upload_bytes"`
-	SavedGzipBytes        uint64        `json:"saved_gzip_bytes"`
-	CompressionRatio      float64       `json:"compression_ratio"`
-	MediaOffloadRequests  uint64        `json:"media_offload_requests"`
-	MediaOffloadItems     uint64        `json:"media_offload_items"`
-	SavedOffloadBytes     uint64        `json:"saved_offload_bytes"`
-	TierRewriteRequests   uint64        `json:"tier_rewrite_requests"`
-	TelemetryBlockedCount uint64        `json:"telemetry_blocked_count"`
-	ConnectTunnelsTotal   uint64        `json:"connect_tunnels_total"`
+	Service                 string        `json:"service"`
+	Version                 string        `json:"version"`
+	PID                     int           `json:"pid"`
+	Listen                  string        `json:"listen"`
+	Upstream                string        `json:"upstream"`
+	UpstreamProxy           string        `json:"upstream_proxy,omitempty"`
+	UptimeSec               int64         `json:"uptime_sec"`
+	GzipLevel               int           `json:"gzip_level"`
+	GzipMinBytes            int           `json:"gzip_min_bytes"`
+	BlockTelemetry          bool          `json:"block_telemetry"`
+	OffloadMedia            bool          `json:"offload_media"`
+	OffloadKeepTurns        int           `json:"offload_keep_turns"`
+	ResponseHeaderTimeoutMs int64         `json:"response_header_timeout_ms,omitempty"`
+	SSEIdleTimeoutMs        int64         `json:"sse_idle_timeout_ms,omitempty"`
+	TierOverrides           TierOverrides `json:"tier_overrides,omitzero"`
+	RequestsTotal           uint64        `json:"requests_total"`
+	RequestsCompressed      uint64        `json:"requests_compressed"`
+	RawUploadBytes          uint64        `json:"raw_upload_bytes"`
+	SentUploadBytes         uint64        `json:"sent_upload_bytes"`
+	SavedGzipBytes          uint64        `json:"saved_gzip_bytes"`
+	CompressionRatio        float64       `json:"compression_ratio"`
+	MediaOffloadRequests    uint64        `json:"media_offload_requests"`
+	MediaOffloadItems       uint64        `json:"media_offload_items"`
+	SavedOffloadBytes       uint64        `json:"saved_offload_bytes"`
+	TierRewriteRequests     uint64        `json:"tier_rewrite_requests"`
+	TelemetryBlockedCount   uint64        `json:"telemetry_blocked_count"`
+	ConnectTunnelsTotal     uint64        `json:"connect_tunnels_total"`
+	ResponseHeaderTimeouts  uint64        `json:"response_header_timeouts"`
+	SSEIdleTimeouts         uint64        `json:"sse_idle_timeouts"`
 }
 
 type serverStats struct {
-	startedAt           time.Time
-	requestsTotal       atomic.Uint64
-	requestsCompressed  atomic.Uint64
-	rawUploadBytes      atomic.Uint64
-	sentUploadBytes     atomic.Uint64
-	offloadRequests     atomic.Uint64
-	offloadItems        atomic.Uint64
-	offloadSavedBytes   atomic.Uint64
-	tierRewriteRequests atomic.Uint64
-	telemetryBlocked    atomic.Uint64
-	connectTunnels      atomic.Uint64
+	startedAt              time.Time
+	requestsTotal          atomic.Uint64
+	requestsCompressed     atomic.Uint64
+	rawUploadBytes         atomic.Uint64
+	sentUploadBytes        atomic.Uint64
+	offloadRequests        atomic.Uint64
+	offloadItems           atomic.Uint64
+	offloadSavedBytes      atomic.Uint64
+	tierRewriteRequests    atomic.Uint64
+	telemetryBlocked       atomic.Uint64
+	connectTunnels         atomic.Uint64
+	responseHeaderTimeouts atomic.Uint64
+	sseIdleTimeouts        atomic.Uint64
 }
 
 type Server struct {
@@ -129,6 +138,7 @@ func Start(cfg Config, logger *log.Logger) (*Server, error) {
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   cfg.DialTimeout,
+		ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
@@ -249,31 +259,35 @@ func (s *Server) Stats() Snapshot {
 		upProxy = s.cfg.UpstreamProxyURL.Redacted()
 	}
 	return Snapshot{
-		Service:               "agy-proxy",
-		Version:               Version,
-		PID:                   os.Getpid(),
-		Listen:                s.Addr(),
-		Upstream:              s.cfg.UpstreamURL.Redacted(),
-		UpstreamProxy:         upProxy,
-		UptimeSec:             int64(time.Since(s.stats.startedAt).Seconds()),
-		GzipLevel:             s.cfg.GzipLevel,
-		GzipMinBytes:          s.cfg.GzipMinBytes,
-		BlockTelemetry:        s.cfg.BlockTelemetry,
-		OffloadMedia:          s.cfg.OffloadMedia,
-		OffloadKeepTurns:      s.cfg.OffloadKeepTurns,
-		TierOverrides:         s.cfg.TierOverrides.Clone(),
-		RequestsTotal:         s.stats.requestsTotal.Load(),
-		RequestsCompressed:    s.stats.requestsCompressed.Load(),
-		RawUploadBytes:        raw,
-		SentUploadBytes:       sent,
-		SavedGzipBytes:        saved,
-		CompressionRatio:      ratio,
-		MediaOffloadRequests:  s.stats.offloadRequests.Load(),
-		MediaOffloadItems:     s.stats.offloadItems.Load(),
-		SavedOffloadBytes:     s.stats.offloadSavedBytes.Load(),
-		TierRewriteRequests:   s.stats.tierRewriteRequests.Load(),
-		TelemetryBlockedCount: s.stats.telemetryBlocked.Load(),
-		ConnectTunnelsTotal:   s.stats.connectTunnels.Load(),
+		Service:                 "agy-proxy",
+		Version:                 Version,
+		PID:                     os.Getpid(),
+		Listen:                  s.Addr(),
+		Upstream:                s.cfg.UpstreamURL.Redacted(),
+		UpstreamProxy:           upProxy,
+		UptimeSec:               int64(time.Since(s.stats.startedAt).Seconds()),
+		GzipLevel:               s.cfg.GzipLevel,
+		GzipMinBytes:            s.cfg.GzipMinBytes,
+		BlockTelemetry:          s.cfg.BlockTelemetry,
+		OffloadMedia:            s.cfg.OffloadMedia,
+		OffloadKeepTurns:        s.cfg.OffloadKeepTurns,
+		ResponseHeaderTimeoutMs: s.cfg.ResponseHeaderTimeout.Milliseconds(),
+		SSEIdleTimeoutMs:        s.cfg.SSEIdleTimeout.Milliseconds(),
+		TierOverrides:           s.cfg.TierOverrides.Clone(),
+		RequestsTotal:           s.stats.requestsTotal.Load(),
+		RequestsCompressed:      s.stats.requestsCompressed.Load(),
+		RawUploadBytes:          raw,
+		SentUploadBytes:         sent,
+		SavedGzipBytes:          saved,
+		CompressionRatio:        ratio,
+		MediaOffloadRequests:    s.stats.offloadRequests.Load(),
+		MediaOffloadItems:       s.stats.offloadItems.Load(),
+		SavedOffloadBytes:       s.stats.offloadSavedBytes.Load(),
+		TierRewriteRequests:     s.stats.tierRewriteRequests.Load(),
+		TelemetryBlockedCount:   s.stats.telemetryBlocked.Load(),
+		ConnectTunnelsTotal:     s.stats.connectTunnels.Load(),
+		ResponseHeaderTimeouts:  s.stats.responseHeaderTimeouts.Load(),
+		SSEIdleTimeouts:         s.stats.sseIdleTimeouts.Load(),
 	}
 }
 
@@ -332,17 +346,21 @@ func (s *Server) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	writeStreamingResponse(w, resp)
+	writeStreamingResponse(w, resp, nil)
 }
 
 func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Request) {
-	var start time.Time
-	if s.cfg.LogRequests {
-		start = time.Now()
-	}
+	start := time.Now()
 	s.stats.requestsTotal.Add(1)
 
 	outReq := cloneOutboundRequest(r)
+	reqCtx := r.Context()
+	var cancelReq context.CancelCauseFunc
+	if s.cfg.SSEIdleTimeout > 0 {
+		reqCtx, cancelReq = context.WithCancelCause(r.Context())
+		defer cancelReq(nil)
+		outReq = outReq.WithContext(reqCtx)
+	}
 	outReq.URL = resolveUpstreamURL(s.cfg.UpstreamURL, r.URL)
 	outReq.Host = s.cfg.UpstreamURL.Host
 	rewriteTierResponse := r.Method != http.MethodHead && s.cfg.TierOverrides.Enabled() && IsFetchAvailableModelsPath(r.URL.Path)
@@ -425,6 +443,12 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 			return
 		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			s.stats.responseHeaderTimeouts.Add(1)
+			s.logger.Printf("%s %s upstream response header timeout dur=%s",
+				r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+		}
 		http.Error(w, "upstream request failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -450,7 +474,23 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 		s.writeTierRewrittenResponse(w, r, resp, clientAcceptsGzip)
 		return
 	}
-	writeStreamingResponse(w, resp)
+	var idle *sseIdleTracker
+	enableSSEIdle := s.cfg.SSEIdleTimeout > 0 && (strings.HasSuffix(r.URL.Path, ":streamGenerateContent") || isEventStreamResponse(resp.Header))
+	if enableSSEIdle {
+		idleTimeout := s.cfg.SSEIdleTimeout
+		idle = &sseIdleTracker{
+			reqCtx:    reqCtx,
+			clientCtx: r.Context(),
+			cancel:    cancelReq,
+			timeout:   idleTimeout,
+			onTimeout: func(written uint64) {
+				s.stats.sseIdleTimeouts.Add(1)
+				s.logger.Printf("%s %s sse idle timeout timeout=%s forwarded=%dB",
+					r.Method, r.URL.Path, idleTimeout, written)
+			},
+		}
+	}
+	writeStreamingResponse(w, resp, idle)
 }
 
 func acceptsGzip(vals []string) bool {
@@ -547,7 +587,7 @@ func ensureVaryAcceptEncoding(h http.Header) {
 func (s *Server) writeTierRewrittenResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, clientAcceptsGzip bool) {
 	ce, singleCE := singleContentEncoding(resp.Header.Values("Content-Encoding"))
 	if !singleCE || (ce != "" && ce != "identity" && ce != "gzip") || resp.ContentLength > DefaultTierMaxResponseBody {
-		writeStreamingResponse(w, resp)
+		writeStreamingResponse(w, resp, nil)
 		return
 	}
 
@@ -566,7 +606,7 @@ func (s *Server) writeTierRewrittenResponse(w http.ResponseWriter, r *http.Reque
 	if exceeded {
 		respCopy := *resp
 		respCopy.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), resp.Body))
-		writeStreamingResponse(w, &respCopy)
+		writeStreamingResponse(w, &respCopy, nil)
 		return
 	}
 
@@ -704,7 +744,27 @@ func copyResponseHeaders(dst, src http.Header) {
 	stripHopByHopHeaders(dst)
 }
 
-func writeStreamingResponse(w http.ResponseWriter, resp *http.Response) {
+func isEventStreamResponse(h http.Header) bool {
+	ct := h.Get("Content-Type")
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil && !errors.Is(err, mime.ErrInvalidMediaParameter) {
+		return false
+	}
+	return strings.EqualFold(mediaType, "text/event-stream")
+}
+
+type sseIdleTracker struct {
+	reqCtx    context.Context
+	clientCtx context.Context
+	cancel    context.CancelCauseFunc
+	timeout   time.Duration
+	onTimeout func(written uint64)
+}
+
+func writeStreamingResponse(w http.ResponseWriter, resp *http.Response, idle *sseIdleTracker) {
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 
@@ -713,26 +773,45 @@ func writeStreamingResponse(w http.ResponseWriter, resp *http.Response) {
 		flusher.Flush()
 	}
 
+	var timer *time.Timer
+	if idle != nil && idle.timeout > 0 {
+		timer = time.AfterFunc(idle.timeout, func() {
+			idle.cancel(errSSEIdleTimeout)
+		})
+		defer timer.Stop()
+	}
+
 	bp := GetCopyBuf()
 	buf := *bp
 	defer PutCopyBuf(bp)
 
+	var written uint64
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			nw, werr := w.Write(buf[:n])
+			if nw > 0 {
+				written += uint64(nw)
+			}
+			if werr != nil {
 				return
 			}
 			if canFlush {
 				flusher.Flush()
+			}
+			if timer != nil {
+				timer.Reset(idle.timeout)
 			}
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
 				return
 			}
+			if idle != nil && idle.clientCtx.Err() == nil && errors.Is(context.Cause(idle.reqCtx), errSSEIdleTimeout) {
+				idle.onTimeout(written)
+			}
 			// Abort downstream connection/stream rather than writing a normal chunked EOF frame
-			// when upstream disconnects mid-stream.
+			// when upstream disconnects or times out mid-stream.
 			panic(http.ErrAbortHandler)
 		}
 	}

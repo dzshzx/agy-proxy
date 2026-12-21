@@ -30,21 +30,23 @@ var defaultTelemetryBlockedHosts = []string{
 }
 
 type Config struct {
-	ListenAddr        string
-	UpstreamURL       *url.URL
-	UpstreamProxyURL  *url.URL
-	GzipLevel         int
-	GzipMinBytes      int
-	BlockTelemetry    bool
-	BlockedHosts      []string
-	OffloadMedia      bool
-	OffloadKeepTurns  int
-	OffloadMinBytes   int
-	OffloadTurnBudget int
-	OffloadMaxBody    int
-	TierOverrides     TierOverrides
-	LogRequests       bool
-	DialTimeout       time.Duration
+	ListenAddr            string
+	UpstreamURL           *url.URL
+	UpstreamProxyURL      *url.URL
+	GzipLevel             int
+	GzipMinBytes          int
+	BlockTelemetry        bool
+	BlockedHosts          []string
+	OffloadMedia          bool
+	OffloadKeepTurns      int
+	OffloadMinBytes       int
+	OffloadTurnBudget     int
+	OffloadMaxBody        int
+	TierOverrides         TierOverrides
+	LogRequests           bool
+	DialTimeout           time.Duration
+	ResponseHeaderTimeout time.Duration
+	SSEIdleTimeout        time.Duration
 }
 
 func DefaultConfig() Config {
@@ -238,6 +240,12 @@ func (c *Config) Validate(actualListenAddr string) error {
 	}
 	if c.DialTimeout <= 0 {
 		c.DialTimeout = 20 * time.Second
+	}
+	if c.ResponseHeaderTimeout < 0 {
+		return fmt.Errorf("response-header-timeout %s must be >= 0", c.ResponseHeaderTimeout)
+	}
+	if c.SSEIdleTimeout < 0 {
+		return fmt.Errorf("sse-idle-timeout %s must be >= 0", c.SSEIdleTimeout)
 	}
 	if c.UpstreamProxyURL != nil && actualListenAddr != "" && SameLoopbackEndpoint(c.UpstreamProxyURL.Host, actualListenAddr) {
 		c.UpstreamProxyURL = nil

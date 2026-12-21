@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -740,5 +741,321 @@ func TestForwardHTTPAuthSOCKS5AndCloseAbortsActiveTunnel(t *testing.T) {
 	case <-readDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("Server.Close() did not abort active CONNECT tunnel connection")
+	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestHTTP2DualStreamSSEIdleIsolation(t *testing.T) {
+	streamAStarted := make(chan struct{})
+	streamACanceled := make(chan struct{})
+	var protoA, protoB atomic.Int32
+	var remoteMu sync.Mutex
+	var remoteA, remoteB string
+
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fl, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		switch r.URL.Query().Get("stream") {
+		case "A":
+			protoA.Store(int32(r.ProtoMajor))
+			remoteMu.Lock()
+			remoteA = r.RemoteAddr
+			remoteMu.Unlock()
+			w.Header().Set("Content-Type", "TEXT/EVENT-STREAM; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: A-1\n\n"))
+			fl.Flush()
+			close(streamAStarted)
+			select {
+			case <-r.Context().Done():
+				close(streamACanceled)
+			case <-time.After(3 * time.Second):
+			}
+		case "B":
+			protoB.Store(int32(r.ProtoMajor))
+			remoteMu.Lock()
+			remoteB = r.RemoteAddr
+			remoteMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			for i := 1; i <= 5; i++ {
+				if i > 1 {
+					select {
+					case <-time.After(50 * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				_, _ = fmt.Fprintf(w, "data: B-%d\n\n", i)
+				fl.Flush()
+			}
+		default:
+			http.Error(w, "unknown stream", http.StatusBadRequest)
+		}
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	var logBuf lockedBuffer
+	cfg := proxy.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	upURL, err := proxy.ParseUpstreamURL(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.UpstreamURL = upURL
+	cfg.UpstreamProxyURL = nil
+	cfg.SSEIdleTimeout = 80 * time.Millisecond
+	srv, err := proxy.Start(cfg, log.New(&logBuf, "", 0))
+	if err != nil {
+		t.Fatalf("proxy.Start: %v", err)
+	}
+	defer srv.Close()
+
+	upstreamTransport := upstream.Client().Transport.(*http.Transport)
+	srv.SetTransportTLSConfigForTest(upstreamTransport.TLSClientConfig.Clone())
+
+	// Start stream A and wait for frame 1 so the HTTP/2 connection is established before stream B starts.
+	reqA, _ := http.NewRequest(http.MethodPost, srv.URL()+"/v1internal:streamGenerateContent?stream=A", nil)
+	reqA.Header.Set("Authorization", "Bearer secret-stream-token")
+	respA, err := http.DefaultClient.Do(reqA)
+	if err != nil {
+		t.Fatalf("stream A GET err: %v", err)
+	}
+	defer respA.Body.Close()
+	<-streamAStarted
+
+	brA := bufio.NewReader(respA.Body)
+	firstLineA, err := brA.ReadString('\n')
+	if err != nil || strings.TrimSpace(firstLineA) != "data: A-1" {
+		t.Fatalf("stream A frame 1 mismatch: line=%q err=%v", firstLineA, err)
+	}
+
+	var wg sync.WaitGroup
+	var errA, errB error
+	var bodyB []byte
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errA = io.ReadAll(brA)
+	}()
+	go func() {
+		defer wg.Done()
+		respB, doErr := http.Post(srv.URL()+"/v1internal:streamGenerateContent?stream=B", "application/json", nil)
+		if doErr != nil {
+			errB = doErr
+			return
+		}
+		defer respB.Body.Close()
+		bodyB, errB = io.ReadAll(respB.Body)
+	}()
+	wg.Wait()
+
+	if protoA.Load() != 2 || protoB.Load() != 2 {
+		t.Fatalf("expected HTTP/2 for both streams, got A=%d B=%d", protoA.Load(), protoB.Load())
+	}
+	remoteMu.Lock()
+	rA, rB := remoteA, remoteB
+	remoteMu.Unlock()
+	if rA == "" || rA != rB {
+		t.Fatalf("expected both streams on the same HTTP/2 connection, got A=%q B=%q", rA, rB)
+	}
+	if errA == nil {
+		t.Fatal("expected stream A to fail after SSEIdleTimeout")
+	}
+	select {
+	case <-streamACanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected upstream stream A context to be canceled after idle timeout")
+	}
+	if errB != nil {
+		t.Fatalf("expected stream B to finish cleanly, got err=%v body=%q", errB, string(bodyB))
+	}
+	for i := 1; i <= 5; i++ {
+		wantFrame := fmt.Sprintf("data: B-%d\n\n", i)
+		if !strings.Contains(string(bodyB), wantFrame) {
+			t.Fatalf("stream B missing frame %q; got %q", wantFrame, string(bodyB))
+		}
+	}
+
+	st := srv.Stats()
+	if st.SSEIdleTimeouts != 1 || st.SSEIdleTimeoutMs != 80 {
+		t.Fatalf("unexpected SSE timeout stats: %+v", st)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "sse idle timeout") || strings.Contains(logs, "secret-stream-token") {
+		t.Fatalf("unexpected SSE timeout log: %q", logs)
+	}
+}
+
+func TestResponseHeaderTimeoutAndConfigValidation(t *testing.T) {
+	negHdr := proxy.DefaultConfig()
+	negHdr.ResponseHeaderTimeout = -1 * time.Millisecond
+	if err := negHdr.Validate(""); err == nil {
+		t.Fatal("expected negative ResponseHeaderTimeout to fail Validate")
+	}
+	negIdle := proxy.DefaultConfig()
+	negIdle.SSEIdleTimeout = -1 * time.Millisecond
+	if err := negIdle.Validate(""); err == nil {
+		t.Fatal("expected negative SSEIdleTimeout to fail Validate")
+	}
+	zeroCfg := proxy.DefaultConfig()
+	if zeroCfg.ResponseHeaderTimeout != 0 || zeroCfg.SSEIdleTimeout != 0 {
+		t.Fatalf("expected default timeouts to be 0, got hdr=%s idle=%s", zeroCfg.ResponseHeaderTimeout, zeroCfg.SSEIdleTimeout)
+	}
+	if err := zeroCfg.Validate(""); err != nil {
+		t.Fatalf("zero timeouts should be valid: %v", err)
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(250 * time.Millisecond):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("too-late"))
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	var logBuf lockedBuffer
+	cfg := proxy.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	upURL, err := proxy.ParseUpstreamURL(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.UpstreamURL = upURL
+	cfg.UpstreamProxyURL = nil
+	cfg.ResponseHeaderTimeout = 60 * time.Millisecond
+	srv, err := proxy.Start(cfg, log.New(&logBuf, "", 0))
+	if err != nil {
+		t.Fatalf("proxy.Start: %v", err)
+	}
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, srv.URL()+"/v1internal:generateContent", strings.NewReader(`{"ping":true}`))
+	req.Header.Set("Authorization", "Bearer secret-header-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway, got %d", resp.StatusCode)
+	}
+	st := srv.Stats()
+	if st.ResponseHeaderTimeouts != 1 || st.ResponseHeaderTimeoutMs != 60 {
+		t.Fatalf("unexpected header timeout stats: %+v", st)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "upstream response header timeout") || strings.Contains(logs, "secret-header-token") {
+		t.Fatalf("unexpected header timeout log: %q", logs)
+	}
+}
+
+func TestSSEClientCancelNotCountedAsIdleTimeout(t *testing.T) {
+	chunk1Sent := make(chan struct{})
+	upstreamCanceled := make(chan struct{})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: first\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		close(chunk1Sent)
+		select {
+		case <-r.Context().Done():
+			close(upstreamCanceled)
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	defer upstream.Close()
+
+	srv := startTestProxy(t, func(c *proxy.Config) {
+		c.SSEIdleTimeout = 150 * time.Millisecond
+	}, upstream.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL()+"/v1internal:streamGenerateContent?alt=sse", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-chunk1Sent
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "data: first" {
+		_ = resp.Body.Close()
+		cancel()
+		t.Fatalf("chunk 1 read failed: line=%q err=%v", line, err)
+	}
+
+	cancel()
+	_ = resp.Body.Close()
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream was not canceled after client cancel")
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	if st := srv.Stats(); st.SSEIdleTimeouts != 0 {
+		t.Fatalf("client cancel must not increment SSEIdleTimeouts, got %+v", st)
+	}
+}
+
+func TestNonSSEPathNotKilledBySSEIdleTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-time.After(150 * time.Millisecond):
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	srv := startTestProxy(t, func(c *proxy.Config) {
+		c.SSEIdleTimeout = 60 * time.Millisecond
+	}, upstream.URL)
+
+	resp, err := http.Get(srv.URL() + "/v1internal:fetchSomething")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("non-SSE response interrupted: status=%d body=%q err=%v", resp.StatusCode, string(body), readErr)
+	}
+	if st := srv.Stats(); st.SSEIdleTimeouts != 0 {
+		t.Fatalf("non-SSE path should not trigger SSEIdleTimeout, got %+v", st)
 	}
 }

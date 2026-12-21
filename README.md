@@ -39,6 +39,7 @@ Flags map to `AGY_PROXY_*` env vars ([full reference](docs/configuration.md)):
 - `--block-telemetry` (`true`): Block `play.googleapis.com` & ACP telemetry
 - `--offload-media` (`false`): Offload prior turns' `inlineData`
 - `--tier-pro` / `--tier-flash` / `--tier-flash-lite` (empty): Prepend model IDs to `tieredModelIds`
+- `--response-header-timeout` / `--sse-idle-timeout` (`0`): Per-stream upstream header & SSE idle timeouts (`0` disables)
 - `--upstream-proxy` (auto): External `http`/`https`/`socks5` proxy
 
 ## Documentation
