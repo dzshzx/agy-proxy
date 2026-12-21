@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"log"
-	"mime"
 	"net"
 	"net/http"
 	"net/textproto"
@@ -90,6 +89,7 @@ type Server struct {
 	ln                net.Listener
 	httpSrv           *http.Server
 	transport         *http.Transport
+	forwardTransport  *http.Transport
 	baseCancel        context.CancelFunc
 	blockedHosts      map[string]struct{}
 	unsupportedGzip   sync.Map // path -> bool (remembers any path returning HTTP 415 on gzip)
@@ -142,6 +142,12 @@ func Start(cfg Config, logger *log.Logger) (*Server, error) {
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
+	fwdTr := tr
+	if cfg.ResponseHeaderTimeout > 0 {
+		fwdTr = tr.Clone()
+		fwdTr.ResponseHeaderTimeout = 0
+	}
+
 	blocked := make(map[string]struct{}, len(cfg.BlockedHosts))
 	for _, h := range cfg.BlockedHosts {
 		if nh := normalizeHostOnly(h); nh != "" {
@@ -154,6 +160,7 @@ func Start(cfg Config, logger *log.Logger) (*Server, error) {
 		cfg:               cfg,
 		ln:                ln,
 		transport:         tr,
+		forwardTransport:  fwdTr,
 		baseCancel:        baseCancel,
 		blockedHosts:      blocked,
 		stats:             serverStats{startedAt: time.Now()},
@@ -214,6 +221,9 @@ func (s *Server) Close() {
 		s.baseCancel()
 		_ = s.httpSrv.Close()
 		s.transport.CloseIdleConnections()
+		if s.forwardTransport != s.transport {
+			s.forwardTransport.CloseIdleConnections()
+		}
 
 		s.tunnelMu.Lock()
 		s.tunnelClosed = true
@@ -315,8 +325,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handleCloudCodeReverseProxy(w, r)
 }
 
-func cloneOutboundRequest(r *http.Request) *http.Request {
-	outReq := r.Clone(r.Context())
+func cloneOutboundRequest(r *http.Request, ctx context.Context) *http.Request {
+	outReq := r.Clone(ctx)
 	outReq.RequestURI = ""
 	outReq.GetBody = nil
 	stripHopByHopHeaders(outReq.Header)
@@ -330,14 +340,14 @@ func (s *Server) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "blocked by agy-proxy telemetry filter", http.StatusForbidden)
 		return
 	}
-	outReq := cloneOutboundRequest(r)
+	outReq := cloneOutboundRequest(r, r.Context())
 	if outReq.Body == http.NoBody || outReq.ContentLength == 0 {
 		outReq.Body = nil
 	}
 	if outReq.Body != nil {
 		defer func() { _ = outReq.Body.Close() }()
 	}
-	resp, err := s.transport.RoundTrip(outReq)
+	resp, err := s.forwardTransport.RoundTrip(outReq)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 			return
@@ -346,21 +356,20 @@ func (s *Server) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	writeStreamingResponse(w, resp, nil)
+	s.writeStreamingResponse(w, resp, nil, nil, nil, 0)
 }
 
 func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	s.stats.requestsTotal.Add(1)
 
-	outReq := cloneOutboundRequest(r)
 	reqCtx := r.Context()
 	var cancelReq context.CancelCauseFunc
 	if s.cfg.SSEIdleTimeout > 0 {
 		reqCtx, cancelReq = context.WithCancelCause(r.Context())
 		defer cancelReq(nil)
-		outReq = outReq.WithContext(reqCtx)
 	}
+	outReq := cloneOutboundRequest(r, reqCtx)
 	outReq.URL = resolveUpstreamURL(s.cfg.UpstreamURL, r.URL)
 	outReq.Host = s.cfg.UpstreamURL.Host
 	rewriteTierResponse := r.Method != http.MethodHead && s.cfg.TierOverrides.Enabled() && IsFetchAvailableModelsPath(r.URL.Path)
@@ -443,8 +452,7 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 			return
 		}
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
+		if isResponseHeaderTimeout(err) {
 			s.stats.responseHeaderTimeouts.Add(1)
 			s.logger.Printf("%s %s upstream response header timeout dur=%s",
 				r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
@@ -474,23 +482,11 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 		s.writeTierRewrittenResponse(w, r, resp, clientAcceptsGzip)
 		return
 	}
-	var idle *sseIdleTracker
-	enableSSEIdle := s.cfg.SSEIdleTimeout > 0 && (strings.HasSuffix(r.URL.Path, ":streamGenerateContent") || isEventStreamResponse(resp.Header))
-	if enableSSEIdle {
-		idleTimeout := s.cfg.SSEIdleTimeout
-		idle = &sseIdleTracker{
-			reqCtx:    reqCtx,
-			clientCtx: r.Context(),
-			cancel:    cancelReq,
-			timeout:   idleTimeout,
-			onTimeout: func(written uint64) {
-				s.stats.sseIdleTimeouts.Add(1)
-				s.logger.Printf("%s %s sse idle timeout timeout=%s forwarded=%dB",
-					r.Method, r.URL.Path, idleTimeout, written)
-			},
-		}
+	var idleTimeout time.Duration
+	if s.cfg.SSEIdleTimeout > 0 && (strings.HasSuffix(r.URL.Path, ":streamGenerateContent") || isEventStreamResponse(resp.Header)) {
+		idleTimeout = s.cfg.SSEIdleTimeout
 	}
-	writeStreamingResponse(w, resp, idle)
+	s.writeStreamingResponse(w, resp, r, reqCtx, cancelReq, idleTimeout)
 }
 
 func acceptsGzip(vals []string) bool {
@@ -587,7 +583,7 @@ func ensureVaryAcceptEncoding(h http.Header) {
 func (s *Server) writeTierRewrittenResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, clientAcceptsGzip bool) {
 	ce, singleCE := singleContentEncoding(resp.Header.Values("Content-Encoding"))
 	if !singleCE || (ce != "" && ce != "identity" && ce != "gzip") || resp.ContentLength > DefaultTierMaxResponseBody {
-		writeStreamingResponse(w, resp, nil)
+		s.writeStreamingResponse(w, resp, nil, nil, nil, 0)
 		return
 	}
 
@@ -606,7 +602,7 @@ func (s *Server) writeTierRewrittenResponse(w http.ResponseWriter, r *http.Reque
 	if exceeded {
 		respCopy := *resp
 		respCopy.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), resp.Body))
-		writeStreamingResponse(w, &respCopy, nil)
+		s.writeStreamingResponse(w, &respCopy, nil, nil, nil, 0)
 		return
 	}
 
@@ -744,27 +740,24 @@ func copyResponseHeaders(dst, src http.Header) {
 	stripHopByHopHeaders(dst)
 }
 
+func isResponseHeaderTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout() && strings.Contains(err.Error(), "timeout awaiting response headers")
+}
+
 func isEventStreamResponse(h http.Header) bool {
-	ct := h.Get("Content-Type")
-	if ct == "" {
-		return false
-	}
-	mediaType, _, err := mime.ParseMediaType(ct)
-	if err != nil && !errors.Is(err, mime.ErrInvalidMediaParameter) {
-		return false
-	}
-	return strings.EqualFold(mediaType, "text/event-stream")
+	mediaType, _, _ := strings.Cut(h.Get("Content-Type"), ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream")
 }
 
-type sseIdleTracker struct {
-	reqCtx    context.Context
-	clientCtx context.Context
-	cancel    context.CancelCauseFunc
-	timeout   time.Duration
-	onTimeout func(written uint64)
-}
-
-func writeStreamingResponse(w http.ResponseWriter, resp *http.Response, idle *sseIdleTracker) {
+func (s *Server) writeStreamingResponse(
+	w http.ResponseWriter,
+	resp *http.Response,
+	req *http.Request,
+	reqCtx context.Context,
+	cancel context.CancelCauseFunc,
+	idleTimeout time.Duration,
+) {
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 
@@ -774,9 +767,9 @@ func writeStreamingResponse(w http.ResponseWriter, resp *http.Response, idle *ss
 	}
 
 	var timer *time.Timer
-	if idle != nil && idle.timeout > 0 {
-		timer = time.AfterFunc(idle.timeout, func() {
-			idle.cancel(errSSEIdleTimeout)
+	if idleTimeout > 0 && cancel != nil {
+		timer = time.AfterFunc(idleTimeout, func() {
+			cancel(errSSEIdleTimeout)
 		})
 		defer timer.Stop()
 	}
@@ -800,15 +793,17 @@ func writeStreamingResponse(w http.ResponseWriter, resp *http.Response, idle *ss
 				flusher.Flush()
 			}
 			if timer != nil {
-				timer.Reset(idle.timeout)
+				timer.Reset(idleTimeout)
 			}
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
 				return
 			}
-			if idle != nil && idle.clientCtx.Err() == nil && errors.Is(context.Cause(idle.reqCtx), errSSEIdleTimeout) {
-				idle.onTimeout(written)
+			if idleTimeout > 0 && req != nil && req.Context().Err() == nil && errors.Is(context.Cause(reqCtx), errSSEIdleTimeout) {
+				s.stats.sseIdleTimeouts.Add(1)
+				s.logger.Printf("%s %s sse idle timeout timeout=%s forwarded=%dB",
+					req.Method, req.URL.Path, idleTimeout, written)
 			}
 			// Abort downstream connection/stream rather than writing a normal chunked EOF frame
 			// when upstream disconnects or times out mid-stream.

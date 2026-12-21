@@ -28,6 +28,11 @@ import (
 
 func startTestProxy(t *testing.T, modify func(*proxy.Config), upstreamURL string) *proxy.Server {
 	t.Helper()
+	return startTestProxyWithLogger(t, modify, upstreamURL, nil)
+}
+
+func startTestProxyWithLogger(t *testing.T, modify func(*proxy.Config), upstreamURL string, logger *log.Logger) *proxy.Server {
+	t.Helper()
 	cfg := proxy.DefaultConfig()
 	cfg.ListenAddr = "127.0.0.1:0"
 	if upstreamURL != "" {
@@ -41,7 +46,7 @@ func startTestProxy(t *testing.T, modify func(*proxy.Config), upstreamURL string
 	if modify != nil {
 		modify(&cfg)
 	}
-	srv, err := proxy.Start(cfg, nil)
+	srv, err := proxy.Start(cfg, logger)
 	if err != nil {
 		t.Fatalf("proxy.Start: %v", err)
 	}
@@ -817,20 +822,9 @@ func TestHTTP2DualStreamSSEIdleIsolation(t *testing.T) {
 	defer upstream.Close()
 
 	var logBuf lockedBuffer
-	cfg := proxy.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	upURL, err := proxy.ParseUpstreamURL(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.UpstreamURL = upURL
-	cfg.UpstreamProxyURL = nil
-	cfg.SSEIdleTimeout = 80 * time.Millisecond
-	srv, err := proxy.Start(cfg, log.New(&logBuf, "", 0))
-	if err != nil {
-		t.Fatalf("proxy.Start: %v", err)
-	}
-	defer srv.Close()
+	srv := startTestProxyWithLogger(t, func(c *proxy.Config) {
+		c.SSEIdleTimeout = 80 * time.Millisecond
+	}, upstream.URL, log.New(&logBuf, "", 0))
 
 	upstreamTransport := upstream.Client().Transport.(*http.Transport)
 	srv.SetTransportTLSConfigForTest(upstreamTransport.TLSClientConfig.Clone())
@@ -939,20 +933,9 @@ func TestResponseHeaderTimeoutAndConfigValidation(t *testing.T) {
 	defer upstream.Close()
 
 	var logBuf lockedBuffer
-	cfg := proxy.DefaultConfig()
-	cfg.ListenAddr = "127.0.0.1:0"
-	upURL, err := proxy.ParseUpstreamURL(upstream.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.UpstreamURL = upURL
-	cfg.UpstreamProxyURL = nil
-	cfg.ResponseHeaderTimeout = 60 * time.Millisecond
-	srv, err := proxy.Start(cfg, log.New(&logBuf, "", 0))
-	if err != nil {
-		t.Fatalf("proxy.Start: %v", err)
-	}
-	defer srv.Close()
+	srv := startTestProxyWithLogger(t, func(c *proxy.Config) {
+		c.ResponseHeaderTimeout = 60 * time.Millisecond
+	}, upstream.URL, log.New(&logBuf, "", 0))
 
 	req, _ := http.NewRequest(http.MethodPost, srv.URL()+"/v1internal:generateContent", strings.NewReader(`{"ping":true}`))
 	req.Header.Set("Authorization", "Bearer secret-header-token")
@@ -1057,5 +1040,77 @@ func TestNonSSEPathNotKilledBySSEIdleTimeout(t *testing.T) {
 	}
 	if st := srv.Stats(); st.SSEIdleTimeouts != 0 {
 		t.Fatalf("non-SSE path should not trigger SSEIdleTimeout, got %+v", st)
+	}
+}
+
+func TestNonHeaderTimeoutAndForwardProxyIsolation(t *testing.T) {
+	// 1. Accept TCP connection but never respond to TLS ClientHello so TLSHandshakeTimeout (DialTimeout) fires.
+	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stallLn.Close()
+	var connMu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		connMu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		connMu.Unlock()
+	})
+	go func() {
+		for {
+			c, aerr := stallLn.Accept()
+			if aerr != nil {
+				return
+			}
+			connMu.Lock()
+			conns = append(conns, c)
+			connMu.Unlock()
+		}
+	}()
+
+	var logBuf lockedBuffer
+	srv := startTestProxyWithLogger(t, func(c *proxy.Config) {
+		c.DialTimeout = 50 * time.Millisecond
+		c.ResponseHeaderTimeout = 500 * time.Millisecond
+	}, "https://"+stallLn.Addr().String(), log.New(&logBuf, "", 0))
+
+	resp, err := http.Get(srv.URL() + "/v1internal:generateContent")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway on TLS handshake timeout, got %d", resp.StatusCode)
+	}
+	if st := srv.Stats(); st.ResponseHeaderTimeouts != 0 {
+		t.Fatalf("TLS handshake timeout must not increment ResponseHeaderTimeouts, got %+v", st)
+	}
+	if logs := logBuf.String(); strings.Contains(logs, "upstream response header timeout") {
+		t.Fatalf("unexpected response header timeout log on TLS handshake timeout: %q", logs)
+	}
+
+	// 2. Forward HTTP requests must not inherit reverse-proxy ResponseHeaderTimeout.
+	slowForward := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(120 * time.Millisecond)
+		_, _ = w.Write([]byte("FORWARD_SLOW_OK"))
+	}))
+	defer slowForward.Close()
+
+	fwdSrv := startTestProxy(t, func(c *proxy.Config) {
+		c.ResponseHeaderTimeout = 50 * time.Millisecond
+	}, "http://127.0.0.1:1")
+	proxyURL, _ := url.Parse(fwdSrv.URL())
+	fwdClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	fwdResp, err := fwdClient.Get(slowForward.URL + "/slow")
+	if err != nil {
+		t.Fatalf("forward request failed: %v", err)
+	}
+	fwdBody, _ := io.ReadAll(fwdResp.Body)
+	_ = fwdResp.Body.Close()
+	if fwdResp.StatusCode != http.StatusOK || string(fwdBody) != "FORWARD_SLOW_OK" {
+		t.Fatalf("forward proxy should not apply ResponseHeaderTimeout: status=%d body=%q", fwdResp.StatusCode, string(fwdBody))
 	}
 }
