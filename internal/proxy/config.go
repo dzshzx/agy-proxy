@@ -241,16 +241,26 @@ func (c *Config) Validate(actualListenAddr string) error {
 	if c.DialTimeout <= 0 {
 		c.DialTimeout = 20 * time.Second
 	}
-	if c.ResponseHeaderTimeout < 0 {
-		return fmt.Errorf("response-header-timeout %s must be >= 0", c.ResponseHeaderTimeout)
+	if err := validateMillisDuration("response-header-timeout", c.ResponseHeaderTimeout); err != nil {
+		return err
 	}
-	if c.SSEIdleTimeout < 0 {
-		return fmt.Errorf("sse-idle-timeout %s must be >= 0", c.SSEIdleTimeout)
+	if err := validateMillisDuration("sse-idle-timeout", c.SSEIdleTimeout); err != nil {
+		return err
 	}
 	if c.UpstreamProxyURL != nil && actualListenAddr != "" && SameLoopbackEndpoint(c.UpstreamProxyURL.Host, actualListenAddr) {
 		c.UpstreamProxyURL = nil
 	}
 	c.TierOverrides = c.TierOverrides.Normalized()
+	return nil
+}
+
+func validateMillisDuration(name string, d time.Duration) error {
+	if d < 0 {
+		return fmt.Errorf("%s %s must be >= 0", name, d)
+	}
+	if d != 0 && (d < time.Millisecond || d%time.Millisecond != 0) {
+		return fmt.Errorf("%s %s must be 0 or a whole multiple of 1ms", name, d)
+	}
 	return nil
 }
 

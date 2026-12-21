@@ -430,8 +430,21 @@ func TestStreamTimeoutEnvParsingAndDaemonReuse(t *testing.T) {
 		t.Fatalf("expected zero timeout *_ms fields omitted from JSON, got: %s", out.String())
 	}
 
-	// Invalid / negative duration env vars fail fast in serve.
-	for _, badEnv := range []string{"not-a-duration", "-5s"} {
+	// Valid millisecond-granular and zero durations parse cleanly.
+	for raw, want := range map[string]time.Duration{
+		"0":    0,
+		"0ms":  0,
+		"1ms":  1 * time.Millisecond,
+		"120s": 120 * time.Second,
+	} {
+		got, err := parseDurationFlag("test-timeout", raw)
+		if err != nil || got != want {
+			t.Fatalf("parseDurationFlag(%q) = (%s, %v), want (%s, nil)", raw, got, err, want)
+		}
+	}
+
+	// Invalid / negative / sub-millisecond / fractional-ms duration env vars fail fast.
+	for _, badEnv := range []string{"not-a-duration", "-5s", "500us", "1500us"} {
 		t.Setenv("AGY_PROXY_RESPONSE_HEADER_TIMEOUT", badEnv)
 		errBuf.Reset()
 		if code := runMain([]string{"agy-proxy", "serve", "--listen", "127.0.0.1:0"}, &out, &errBuf); code != 2 {
@@ -439,10 +452,16 @@ func TestStreamTimeoutEnvParsingAndDaemonReuse(t *testing.T) {
 		}
 	}
 	_ = os.Unsetenv("AGY_PROXY_RESPONSE_HEADER_TIMEOUT")
-	t.Setenv("AGY_PROXY_SSE_IDLE_TIMEOUT", "-10ms")
+	for _, badEnv := range []string{"-10ms", "500us", "1500us"} {
+		t.Setenv("AGY_PROXY_SSE_IDLE_TIMEOUT", badEnv)
+		errBuf.Reset()
+		if code := runMain([]string{"agy-proxy", "serve", "--listen", "127.0.0.1:0"}, &out, &errBuf); code != 2 {
+			t.Fatalf("expected exit 2 for AGY_PROXY_SSE_IDLE_TIMEOUT=%q, got %d (%s)", badEnv, code, errBuf.String())
+		}
+	}
 	errBuf.Reset()
-	if code := runMain([]string{"agy-proxy", "serve", "--listen", "127.0.0.1:0"}, &out, &errBuf); code != 2 {
-		t.Fatalf("expected exit 2 for negative AGY_PROXY_SSE_IDLE_TIMEOUT, got %d (%s)", code, errBuf.String())
+	if code := runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf); code != 2 {
+		t.Fatalf("expected exit 2 for exec with AGY_PROXY_SSE_IDLE_TIMEOUT=1500us, got %d (%s)", code, errBuf.String())
 	}
 	_ = os.Unsetenv("AGY_PROXY_SSE_IDLE_TIMEOUT")
 

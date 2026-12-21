@@ -233,6 +233,9 @@ func parseDurationFlag(name, raw string) (time.Duration, error) {
 	if d < 0 {
 		return 0, fmt.Errorf("%s %s must be >= 0", name, d)
 	}
+	if d != 0 && (d < time.Millisecond || d%time.Millisecond != 0) {
+		return 0, fmt.Errorf("%s %s must be 0 or a whole multiple of 1ms", name, d)
+	}
 	return d, nil
 }
 

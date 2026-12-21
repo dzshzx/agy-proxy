@@ -356,7 +356,7 @@ func (s *Server) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	s.writeStreamingResponse(w, resp, nil, nil, nil, 0)
+	s.writeStreamingResponse(w, resp, nil, nil, 0)
 }
 
 func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Request) {
@@ -486,7 +486,7 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 	if s.cfg.SSEIdleTimeout > 0 && (strings.HasSuffix(r.URL.Path, ":streamGenerateContent") || isEventStreamResponse(resp.Header)) {
 		idleTimeout = s.cfg.SSEIdleTimeout
 	}
-	s.writeStreamingResponse(w, resp, r, reqCtx, cancelReq, idleTimeout)
+	s.writeStreamingResponse(w, resp, r, cancelReq, idleTimeout)
 }
 
 func acceptsGzip(vals []string) bool {
@@ -583,7 +583,7 @@ func ensureVaryAcceptEncoding(h http.Header) {
 func (s *Server) writeTierRewrittenResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, clientAcceptsGzip bool) {
 	ce, singleCE := singleContentEncoding(resp.Header.Values("Content-Encoding"))
 	if !singleCE || (ce != "" && ce != "identity" && ce != "gzip") || resp.ContentLength > DefaultTierMaxResponseBody {
-		s.writeStreamingResponse(w, resp, nil, nil, nil, 0)
+		s.writeStreamingResponse(w, resp, nil, nil, 0)
 		return
 	}
 
@@ -602,7 +602,7 @@ func (s *Server) writeTierRewrittenResponse(w http.ResponseWriter, r *http.Reque
 	if exceeded {
 		respCopy := *resp
 		respCopy.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), resp.Body))
-		s.writeStreamingResponse(w, &respCopy, nil, nil, nil, 0)
+		s.writeStreamingResponse(w, &respCopy, nil, nil, 0)
 		return
 	}
 
@@ -754,7 +754,6 @@ func (s *Server) writeStreamingResponse(
 	w http.ResponseWriter,
 	resp *http.Response,
 	req *http.Request,
-	reqCtx context.Context,
 	cancel context.CancelCauseFunc,
 	idleTimeout time.Duration,
 ) {
@@ -766,12 +765,57 @@ func (s *Server) writeStreamingResponse(
 		flusher.Flush()
 	}
 
-	var timer *time.Timer
-	if idleTimeout > 0 && cancel != nil {
+	var (
+		timerMu  sync.Mutex
+		timer    *time.Timer
+		gen      uint64
+		armed    bool
+		timedOut bool
+	)
+	useIdleTimer := idleTimeout > 0 && cancel != nil
+
+	armTimer := func() {
+		if !useIdleTimer {
+			return
+		}
+		timerMu.Lock()
+		gen++
+		myGen := gen
+		armed = true
+		if timer != nil {
+			timer.Stop()
+		}
 		timer = time.AfterFunc(idleTimeout, func() {
+			timerMu.Lock()
+			if !armed || gen != myGen {
+				timerMu.Unlock()
+				return
+			}
+			armed = false
+			timedOut = true
+			timerMu.Unlock()
 			cancel(errSSEIdleTimeout)
 		})
-		defer timer.Stop()
+		timerMu.Unlock()
+	}
+
+	disarmTimer := func() bool {
+		if !useIdleTimer {
+			return false
+		}
+		timerMu.Lock()
+		armed = false
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+		fired := timedOut
+		timerMu.Unlock()
+		return fired
+	}
+
+	if useIdleTimer {
+		defer disarmTimer()
 	}
 
 	bp := GetCopyBuf()
@@ -780,7 +824,9 @@ func (s *Server) writeStreamingResponse(
 
 	var written uint64
 	for {
+		armTimer()
 		n, rerr := resp.Body.Read(buf)
+		fired := disarmTimer()
 		if n > 0 {
 			nw, werr := w.Write(buf[:n])
 			if nw > 0 {
@@ -792,15 +838,12 @@ func (s *Server) writeStreamingResponse(
 			if canFlush {
 				flusher.Flush()
 			}
-			if timer != nil {
-				timer.Reset(idleTimeout)
-			}
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
 				return
 			}
-			if idleTimeout > 0 && req != nil && req.Context().Err() == nil && errors.Is(context.Cause(reqCtx), errSSEIdleTimeout) {
+			if fired && req != nil && req.Context().Err() == nil {
 				s.stats.sseIdleTimeouts.Add(1)
 				s.logger.Printf("%s %s sse idle timeout timeout=%s forwarded=%dB",
 					req.Method, req.URL.Path, idleTimeout, written)

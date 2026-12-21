@@ -904,22 +904,29 @@ func TestHTTP2DualStreamSSEIdleIsolation(t *testing.T) {
 }
 
 func TestResponseHeaderTimeoutAndConfigValidation(t *testing.T) {
-	negHdr := proxy.DefaultConfig()
-	negHdr.ResponseHeaderTimeout = -1 * time.Millisecond
-	if err := negHdr.Validate(""); err == nil {
-		t.Fatal("expected negative ResponseHeaderTimeout to fail Validate")
-	}
-	negIdle := proxy.DefaultConfig()
-	negIdle.SSEIdleTimeout = -1 * time.Millisecond
-	if err := negIdle.Validate(""); err == nil {
-		t.Fatal("expected negative SSEIdleTimeout to fail Validate")
+	for _, bad := range []time.Duration{-1 * time.Millisecond, 500 * time.Microsecond, 1500 * time.Microsecond} {
+		negHdr := proxy.DefaultConfig()
+		negHdr.ResponseHeaderTimeout = bad
+		if err := negHdr.Validate(""); err == nil {
+			t.Fatalf("expected ResponseHeaderTimeout=%s to fail Validate", bad)
+		}
+		negIdle := proxy.DefaultConfig()
+		negIdle.SSEIdleTimeout = bad
+		if err := negIdle.Validate(""); err == nil {
+			t.Fatalf("expected SSEIdleTimeout=%s to fail Validate", bad)
+		}
 	}
 	zeroCfg := proxy.DefaultConfig()
 	if zeroCfg.ResponseHeaderTimeout != 0 || zeroCfg.SSEIdleTimeout != 0 {
 		t.Fatalf("expected default timeouts to be 0, got hdr=%s idle=%s", zeroCfg.ResponseHeaderTimeout, zeroCfg.SSEIdleTimeout)
 	}
-	if err := zeroCfg.Validate(""); err != nil {
-		t.Fatalf("zero timeouts should be valid: %v", err)
+	for _, good := range []time.Duration{0, 1 * time.Millisecond, 120 * time.Second} {
+		cfg := proxy.DefaultConfig()
+		cfg.ResponseHeaderTimeout = good
+		cfg.SSEIdleTimeout = good
+		if err := cfg.Validate(""); err != nil {
+			t.Fatalf("expected timeout=%s to be valid: %v", good, err)
+		}
 	}
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1112,5 +1119,137 @@ func TestNonHeaderTimeoutAndForwardProxyIsolation(t *testing.T) {
 	_ = fwdResp.Body.Close()
 	if fwdResp.StatusCode != http.StatusOK || string(fwdBody) != "FORWARD_SLOW_OK" {
 		t.Fatalf("forward proxy should not apply ResponseHeaderTimeout: status=%d body=%q", fwdResp.StatusCode, string(fwdBody))
+	}
+}
+
+type slowFlushWriter struct {
+	*httptest.ResponseRecorder
+	writeDelay time.Duration
+	flushDelay time.Duration
+}
+
+func (sw *slowFlushWriter) Write(p []byte) (int, error) {
+	if sw.writeDelay > 0 {
+		time.Sleep(sw.writeDelay)
+	}
+	return sw.ResponseRecorder.Write(p)
+}
+
+func (sw *slowFlushWriter) Flush() {
+	if sw.flushDelay > 0 {
+		time.Sleep(sw.flushDelay)
+	}
+	sw.ResponseRecorder.Flush()
+}
+
+func TestSSEDownstreamBackpressureNotIdleTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		for i := 1; i <= 3; i++ {
+			_, _ = fmt.Fprintf(w, "data: chunk-%d\n\n", i)
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	var logBuf lockedBuffer
+	srv := startTestProxyWithLogger(t, func(c *proxy.Config) {
+		c.SSEIdleTimeout = 60 * time.Millisecond
+	}, upstream.URL, log.New(&logBuf, "", 0))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1internal:streamGenerateContent?alt=sse", nil)
+	sw := &slowFlushWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		writeDelay:       150 * time.Millisecond,
+		flushDelay:       80 * time.Millisecond,
+	}
+	srv.ServeHTTP(sw, req)
+
+	want := "data: chunk-1\n\ndata: chunk-2\n\ndata: chunk-3\n\n"
+	if sw.Code != http.StatusOK || sw.Body.String() != want {
+		t.Fatalf("slow downstream SSE corrupted: status=%d body=%q want=%q", sw.Code, sw.Body.String(), want)
+	}
+	if st := srv.Stats(); st.SSEIdleTimeouts != 0 {
+		t.Fatalf("slow downstream backpressure must not trigger SSEIdleTimeouts, got %+v", st)
+	}
+	if logs := logBuf.String(); strings.Contains(logs, "sse idle timeout") {
+		t.Fatalf("unexpected sse idle timeout log on slow downstream: %q", logs)
+	}
+}
+
+func TestSSEUpstreamResetNotCountedAsIdleTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			_, _ = w.Write([]byte("data: partial\n\n"))
+			fl.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			conn, _, _ := hj.Hijack()
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	var logBuf lockedBuffer
+	srv := startTestProxyWithLogger(t, func(c *proxy.Config) {
+		c.SSEIdleTimeout = 150 * time.Millisecond
+	}, upstream.URL, log.New(&logBuf, "", 0))
+
+	resp, err := http.Post(srv.URL()+"/v1internal:streamGenerateContent?alt=sse", "application/json", nil)
+	if err != nil {
+		t.Fatalf("initial POST err: %v", err)
+	}
+	_, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr == nil {
+		t.Fatal("expected read error on upstream reset, got nil")
+	}
+	if st := srv.Stats(); st.SSEIdleTimeouts != 0 {
+		t.Fatalf("upstream reset must not increment SSEIdleTimeouts, got %+v", st)
+	}
+	if logs := logBuf.String(); strings.Contains(logs, "sse idle timeout") {
+		t.Fatalf("unexpected sse idle timeout log on upstream reset: %q", logs)
+	}
+}
+
+func TestSetTransportTLSConfigSyncsForwardTransport(t *testing.T) {
+	tlsTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("FORWARD_TLS_OK"))
+	}))
+	defer tlsTarget.Close()
+
+	srv := startTestProxy(t, func(c *proxy.Config) {
+		c.ResponseHeaderTimeout = 100 * time.Millisecond
+	}, "http://127.0.0.1:1")
+
+	tlsCfg := tlsTarget.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	srv.SetTransportTLSConfigForTest(tlsCfg)
+
+	req1 := httptest.NewRequest(http.MethodGet, tlsTarget.URL+"/ok", nil)
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || rec1.Body.String() != "FORWARD_TLS_OK" {
+		t.Fatalf("expected forward TLS request to use synced TLS config: status=%d body=%q", rec1.Code, rec1.Body.String())
+	}
+
+	// Clearing TLS config must also propagate to forwardTransport so a fresh self-signed target fails verification.
+	tlsTarget2 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("SHOULD_FAIL"))
+	}))
+	defer tlsTarget2.Close()
+	srv.SetTransportTLSConfigForTest(nil)
+	req2 := httptest.NewRequest(http.MethodGet, tlsTarget2.URL+"/fail", nil)
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 after clearing TLS config on forwardTransport, got %d", rec2.Code)
 	}
 }
