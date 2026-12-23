@@ -11,7 +11,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -280,13 +279,6 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	tierDesc := cmp.Or(st.TierOverrides.Summary(), "none")
 	logger.Printf("listening on %s -> %s (upstream_proxy=%s, gzip_level=%d, min_bytes=%d, block_telemetry=%v, offload_media=%v, offload_turn_budget=%s, trim_video=%v, tier_overrides=%s, response_header_timeout=%s, sse_idle_timeout=%s)",
 		srv.URL(), cfg.UpstreamURL.Redacted(), upProxyDesc, cfg.GzipLevel, cfg.GzipMinBytes, cfg.BlockTelemetry, cfg.OffloadMedia, formatBytes(uint64(max(cfg.OffloadTurnBudget, 0))), cfg.TrimVideo, tierDesc, cfg.ResponseHeaderTimeout, cfg.SSEIdleTimeout)
-	if cfg.TrimVideo {
-		if resolved, err := exec.LookPath(cfg.FFmpegBin); err != nil {
-			logger.Printf("warning: --trim-video enabled but ffmpeg executable %q not found in PATH (%v); video trimming will fall back to passthrough", cfg.FFmpegBin, err)
-		} else {
-			logger.Printf("video trimmer ready: ffmpeg=%s min_bytes=%s", resolved, formatBytes(uint64(max(cfg.VideoTrimMinBytes, 0))))
-		}
-	}
 	fmt.Fprintf(stdout, "%s\n", srv.URL())
 
 	sigCh := make(chan os.Signal, 2)

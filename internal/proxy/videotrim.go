@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -79,6 +80,7 @@ type VideoTrimmer struct {
 	mu         sync.Mutex
 	availOnce  sync.Once
 	ffmpegPath string
+	resolveErr error
 	cacheList  *list.List
 	cacheMap   map[trimCacheKey]*list.Element
 	cacheBytes int
@@ -107,24 +109,32 @@ func NewVideoTrimmer(ffmpegBin string) *VideoTrimmer {
 
 func (vt *VideoTrimmer) resolveFFmpeg() string {
 	vt.availOnce.Do(func() {
-		if path, err := exec.LookPath(vt.ffmpegBin); err == nil {
+		path, err := exec.LookPath(vt.ffmpegBin)
+		if err == nil {
 			vt.ffmpegPath = path
+		} else {
+			vt.resolveErr = err
 		}
 	})
 	return vt.ffmpegPath
 }
 
+func (vt *VideoTrimmer) available() bool {
+	return vt != nil && (vt.testHook != nil || vt.resolveFFmpeg() != "")
+}
+
 // TrimBase64 returns (trimmedB64, cacheHit, ok). When ok is false, the caller keeps the original blob.
 func (vt *VideoTrimmer) TrimBase64(ctx context.Context, b64Data string, spec VideoMetadataSpec) (trimmedB64 string, cacheHit bool, ok bool) {
-	if vt == nil || !spec.Eligible() || len(b64Data) == 0 {
-		return "", false, false
-	}
-	if vt.testHook == nil && vt.resolveFFmpeg() == "" {
+	return vt.trimBase64Bytes(ctx, []byte(b64Data), spec)
+}
+
+func (vt *VideoTrimmer) trimBase64Bytes(ctx context.Context, b64Data []byte, spec VideoMetadataSpec) (trimmedB64 string, cacheHit bool, ok bool) {
+	if !vt.available() || !spec.Eligible() || len(b64Data) == 0 {
 		return "", false, false
 	}
 
 	key := trimCacheKey{
-		sha:        sha256.Sum256([]byte(b64Data)),
+		sha:        sha256.Sum256(b64Data),
 		startMs:    spec.Start.Milliseconds(),
 		endMs:      spec.End.Milliseconds(),
 		hasStart:   spec.HasStart,
@@ -175,12 +185,7 @@ func (vt *VideoTrimmer) TrimBase64(ctx context.Context, b64Data string, spec Vid
 		vt.mu.Unlock()
 	}()
 
-	rawVideo, err := base64.StdEncoding.DecodeString(b64Data)
-	if err != nil || len(rawVideo) == 0 {
-		return "", false, false
-	}
-
-	trimmedRaw, err := vt.runTrim(ctx, rawVideo, spec)
+	trimmedRaw, err := vt.runTrimFromBase64(ctx, b64Data, spec)
 	if err != nil || len(trimmedRaw) == 0 {
 		return "", false, false
 	}
@@ -230,9 +235,14 @@ func (vt *VideoTrimmer) putCacheLocked(key trimCacheKey, trimmedB64 string, skip
 	}
 }
 
-func (vt *VideoTrimmer) runTrim(ctx context.Context, rawVideo []byte, spec VideoMetadataSpec) ([]byte, error) {
+func (vt *VideoTrimmer) runTrimFromBase64(ctx context.Context, b64Data []byte, spec VideoMetadataSpec) ([]byte, error) {
 	if vt.testHook != nil {
-		return vt.testHook(ctx, rawVideo, spec)
+		rawVideo := make([]byte, base64.StdEncoding.DecodedLen(len(b64Data)))
+		n, err := base64.StdEncoding.Decode(rawVideo, b64Data)
+		if err != nil || n == 0 {
+			return nil, fmt.Errorf("invalid base64 video payload: %w", err)
+		}
+		return vt.testHook(ctx, rawVideo[:n], spec)
 	}
 	select {
 	case vt.sem <- struct{}{}:
@@ -251,9 +261,15 @@ func (vt *VideoTrimmer) runTrim(ctx context.Context, rawVideo []byte, spec Video
 	inPath := inFile.Name()
 	defer func() { _ = os.Remove(inPath) }()
 
-	if _, err := inFile.Write(rawVideo); err != nil {
+	// Stream base64 decoding directly to disk so large video payloads never occupy
+	// an extra full decoded buffer in Go heap.
+	n, err := io.Copy(inFile, base64.NewDecoder(base64.StdEncoding, bytes.NewReader(b64Data)))
+	if err != nil || n == 0 {
 		_ = inFile.Close()
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("empty decoded video payload")
 	}
 	if err := inFile.Close(); err != nil {
 		return nil, err
@@ -418,6 +434,15 @@ func isFramesOnlyContentLayers(raw json.RawMessage) bool {
 	return true
 }
 
+func isVideoOffsetKey(k string) bool {
+	switch k {
+	case "startOffset", "start_offset", "endOffset", "end_offset":
+		return true
+	default:
+		return false
+	}
+}
+
 func rewriteTrimmedVideoPart(origPart map[string]json.RawMessage, trimmedB64 string, metaKey string, metaMap map[string]json.RawMessage, stripOffsets bool) map[string]any {
 	out := make(map[string]any, len(origPart))
 	for k, v := range origPart {
@@ -445,12 +470,10 @@ func rewriteTrimmedVideoPart(origPart map[string]json.RawMessage, trimmedB64 str
 	if stripOffsets && metaKey != "" && len(metaMap) > 0 {
 		metaOut := make(map[string]any, len(metaMap))
 		for k, v := range metaMap {
-			switch k {
-			case "startOffset", "start_offset", "endOffset", "end_offset":
+			if isVideoOffsetKey(k) {
 				continue
-			default:
-				metaOut[k] = v
 			}
+			metaOut[k] = v
 		}
 		if len(metaOut) == 0 {
 			delete(out, metaKey)

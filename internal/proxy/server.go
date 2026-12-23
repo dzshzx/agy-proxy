@@ -178,6 +178,11 @@ func Start(cfg Config, logger *log.Logger) (*Server, error) {
 	var trimmer *VideoTrimmer
 	if cfg.TrimVideo {
 		trimmer = NewVideoTrimmer(cfg.FFmpegBin)
+		if resolved := trimmer.resolveFFmpeg(); resolved == "" {
+			logger.Printf("warning: --trim-video enabled but ffmpeg executable %q not found in PATH (%v); video trimming will fall back to passthrough", cfg.FFmpegBin, trimmer.resolveErr)
+		} else {
+			logger.Printf("video trimmer ready: ffmpeg=%s min_bytes=%dB", resolved, cfg.VideoTrimMinBytes)
+		}
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())

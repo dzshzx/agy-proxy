@@ -65,16 +65,19 @@ func IsInferenceGeneratePath(path string) bool {
 }
 
 type mediaLocation struct {
-	contentIdx  int
-	partIdx     int
-	funcPartIdx int // -1 for direct Part.inlineData, >= 0 for FunctionResponse.parts[k].inlineData
-	mimeType    string
-	b64Len      int
-	origB64Len  int
-	turnIdx     int
-	partMap     map[string]json.RawMessage
-	dataRaw     json.RawMessage
-	dedupReason bool
+	contentIdx    int
+	partIdx       int
+	funcPartIdx   int // -1 for direct Part.inlineData, >= 0 for FunctionResponse.parts[k].inlineData
+	mimeType      string
+	b64Len        int
+	origB64Len    int
+	turnIdx       int
+	partMap       map[string]json.RawMessage
+	dataRaw       json.RawMessage
+	dataUnescaped bool
+	evicted       bool
+	dedupReason   bool
+	trim          *trimmedPartSpec
 }
 
 type trimmedPartSpec struct {
@@ -154,9 +157,6 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 	if err := json.Unmarshal(reqMap["contents"], &rawContents); err != nil || len(rawContents) == 0 {
 		return MediaProcessResult{Body: raw}
 	}
-	if !opts.TrimVideo && len(rawContents) <= 1 {
-		return MediaProcessResult{Body: raw}
-	}
 
 	parsedContents := make([]map[string]json.RawMessage, len(rawContents))
 	parsedParts := make([][]map[string]json.RawMessage, len(rawContents))
@@ -204,17 +204,18 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 		parsedParts[ci] = parts
 
 		for pi, pm := range parts {
-			if mime, b64Len, dataRaw, ok := inspectInlineBlob(pm); ok {
+			if mime, b64Len, dataRaw, unescaped, ok := inspectInlineBlob(pm); ok {
 				locations = append(locations, mediaLocation{
-					contentIdx:  ci,
-					partIdx:     pi,
-					funcPartIdx: -1,
-					mimeType:    mime,
-					b64Len:      b64Len,
-					origB64Len:  b64Len,
-					turnIdx:     currentTurn,
-					partMap:     pm,
-					dataRaw:     dataRaw,
+					contentIdx:    ci,
+					partIdx:       pi,
+					funcPartIdx:   -1,
+					mimeType:      mime,
+					b64Len:        b64Len,
+					origB64Len:    b64Len,
+					turnIdx:       currentTurn,
+					partMap:       pm,
+					dataRaw:       dataRaw,
+					dataUnescaped: unescaped,
 				})
 			}
 			if frs := parseMediaFunctionResponses(pm); len(frs) > 0 {
@@ -222,17 +223,18 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 				cachedFRs[coord] = frs
 				for _, fr := range frs {
 					for fpi, fpm := range fr.frParts {
-						if mime, b64Len, dataRaw, ok := inspectInlineBlob(fpm); ok {
+						if mime, b64Len, dataRaw, unescaped, ok := inspectInlineBlob(fpm); ok {
 							locations = append(locations, mediaLocation{
-								contentIdx:  ci,
-								partIdx:     pi,
-								funcPartIdx: fpi,
-								mimeType:    mime,
-								b64Len:      b64Len,
-								origB64Len:  b64Len,
-								turnIdx:     currentTurn,
-								partMap:     fpm,
-								dataRaw:     dataRaw,
+								contentIdx:    ci,
+								partIdx:       pi,
+								funcPartIdx:   fpi,
+								mimeType:      mime,
+								b64Len:        b64Len,
+								origB64Len:    b64Len,
+								turnIdx:       currentTurn,
+								partMap:       fpm,
+								dataRaw:       dataRaw,
+								dataUnescaped: unescaped,
 							})
 						}
 					}
@@ -249,13 +251,6 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 	activeStartTurn := max(totalTurns-opts.OffloadKeepTurns, 0)
 	lastContentIdx := len(rawContents) - 1
 
-	frEvictSet := map[partCoord]map[int]mediaLocation{}
-	directEvict := map[partCoord]mediaLocation{}
-	frTrimSet := map[partCoord]map[int]trimmedPartSpec{}
-	directTrim := map[partCoord]trimmedPartSpec{}
-	dirtyContents := map[int]bool{}
-
-	evictedIdx := make([]bool, len(locations))
 	removedCount := 0
 	dedupCount := 0
 	trimmedCount := 0
@@ -264,38 +259,29 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 	var savedTrimApprox int64
 
 	recordEviction := func(idx int, dedup bool) {
-		if evictedIdx[idx] {
+		loc := &locations[idx]
+		if loc.evicted {
 			return
 		}
-		evictedIdx[idx] = true
-		loc := locations[idx]
+		if loc.trim != nil {
+			trimmedCount--
+			savedTrimApprox -= int64(loc.trim.savedB64)
+			loc.trim = nil
+		}
+		loc.evicted = true
 		loc.dedupReason = dedup
 		removedCount++
 		if dedup {
 			dedupCount++
 		}
 		savedOffloadApprox += int64(loc.origB64Len)
-		dirtyContents[loc.contentIdx] = true
-		coord := partCoord{ci: loc.contentIdx, pi: loc.partIdx}
-		if loc.funcPartIdx < 0 {
-			directEvict[coord] = loc
-			delete(directTrim, coord)
-			return
-		}
-		if frEvictSet[coord] == nil {
-			frEvictSet[coord] = map[int]mediaLocation{}
-		}
-		frEvictSet[coord][loc.funcPartIdx] = loc
-		if tm := frTrimSet[coord]; tm != nil {
-			delete(tm, loc.funcPartIdx)
-		}
 	}
 
 	// Phase 1: Evict completed prior-turn media first so we never waste ffmpeg CPU on dead turns.
 	keptNewestInLast := false
 	if opts.OffloadMedia {
 		for idx := len(locations) - 1; idx >= 0; idx-- {
-			loc := locations[idx]
+			loc := &locations[idx]
 			if loc.origB64Len < opts.OffloadMinBytes {
 				continue
 			}
@@ -310,25 +296,22 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 	}
 
 	// Phase 2: Trim/resample surviving video/* media items with videoMetadata.
-	if opts.TrimVideo && trimmer != nil {
+	if opts.TrimVideo && trimmer.available() {
 		minTrimB64 := (opts.VideoTrimMinBytes * 4) / 3
 		for idx := range locations {
-			if evictedIdx[idx] {
-				continue
-			}
 			loc := &locations[idx]
-			if !isVideoMIME(loc.mimeType) || loc.b64Len < minTrimB64 {
+			if loc.evicted || !isVideoMIME(loc.mimeType) || loc.b64Len < minTrimB64 {
 				continue
 			}
 			metaKey, metaMap, spec, hasMeta := ParseVideoMetadata(loc.partMap)
 			if !hasMeta || !spec.Eligible() {
 				continue
 			}
-			origB64, ok := decodeJSONStringFast(loc.dataRaw)
-			if !ok || len(origB64) < minTrimB64 {
+			origB64, ok := decodeJSONBytesFast(loc.dataRaw, loc.dataUnescaped)
+			if !ok {
 				continue
 			}
-			trimmedB64, cacheHit, trimmed := trimmer.TrimBase64(ctx, origB64, spec)
+			trimmedB64, cacheHit, trimmed := trimmer.trimBase64Bytes(ctx, origB64, spec)
 			if cacheHit {
 				trimCacheHits++
 			}
@@ -336,7 +319,7 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 				continue
 			}
 			saved := len(origB64) - len(trimmedB64)
-			tspec := trimmedPartSpec{
+			loc.trim = &trimmedPartSpec{
 				trimmedB64:   trimmedB64,
 				metaKey:      metaKey,
 				metaMap:      metaMap,
@@ -345,57 +328,66 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 			}
 			loc.b64Len = len(trimmedB64)
 			loc.mimeType = "video/mp4"
-			dirtyContents[loc.contentIdx] = true
-			coord := partCoord{ci: loc.contentIdx, pi: loc.partIdx}
-			if loc.funcPartIdx < 0 {
-				directTrim[coord] = tspec
-			} else {
-				if frTrimSet[coord] == nil {
-					frTrimSet[coord] = map[int]trimmedPartSpec{}
-				}
-				frTrimSet[coord][loc.funcPartIdx] = tspec
-			}
+			trimmedCount++
+			savedTrimApprox += int64(saved)
 		}
 	}
 
 	// Phase 3: Deduplicate exact active-turn duplicates & enforce OffloadTurnBudget using post-trim sizes.
 	if opts.OffloadMedia {
+		type dedupBucketKey struct {
+			mime   string
+			b64Len int
+		}
+		bucketCounts := make(map[dedupBucketKey]int)
+		for idx := range locations {
+			loc := &locations[idx]
+			if loc.evicted || loc.origB64Len < opts.OffloadMinBytes {
+				continue
+			}
+			bucketCounts[dedupBucketKey{
+				mime:   strings.ToLower(strings.TrimSpace(loc.mimeType)),
+				b64Len: loc.b64Len,
+			}]++
+		}
+
 		activeRetainedBytes := 0
 		keptAtLeastOneInLastContent := false
-		seenActiveKeys := map[[32]byte]struct{}{}
+		var seenActiveKeys map[[32]byte]struct{}
 
 		for idx := len(locations) - 1; idx >= 0; idx-- {
-			if evictedIdx[idx] {
-				continue
-			}
-			loc := locations[idx]
-			if loc.origB64Len < opts.OffloadMinBytes {
+			loc := &locations[idx]
+			if loc.evicted || loc.origB64Len < opts.OffloadMinBytes {
 				continue
 			}
 
-			var trimmedData string
-			coord := partCoord{ci: loc.contentIdx, pi: loc.partIdx}
-			if loc.funcPartIdx < 0 {
-				if ts, ok := directTrim[coord]; ok {
-					trimmedData = ts.trimmedB64
-				}
-			} else if tm := frTrimSet[coord]; tm != nil {
-				if ts, ok := tm[loc.funcPartIdx]; ok {
-					trimmedData = ts.trimmedB64
+			bkey := dedupBucketKey{
+				mime:   strings.ToLower(strings.TrimSpace(loc.mimeType)),
+				b64Len: loc.b64Len,
+			}
+			mayHaveDup := bucketCounts[bkey] >= 2
+			var dkey [32]byte
+			if mayHaveDup {
+				dkey = computeMediaDedupKey(loc)
+				if seenActiveKeys == nil {
+					seenActiveKeys = make(map[[32]byte]struct{})
 				}
 			}
-			dkey := computeMediaDedupKey(loc.mimeType, loc.dataRaw, trimmedData, loc.partMap)
 
 			if loc.contentIdx == lastContentIdx && !keptAtLeastOneInLastContent {
 				keptAtLeastOneInLastContent = true
 				activeRetainedBytes += loc.b64Len
-				seenActiveKeys[dkey] = struct{}{}
+				if mayHaveDup {
+					seenActiveKeys[dkey] = struct{}{}
+				}
 				continue
 			}
 
-			if _, dup := seenActiveKeys[dkey]; dup {
-				recordEviction(idx, true)
-				continue
+			if mayHaveDup {
+				if _, dup := seenActiveKeys[dkey]; dup {
+					recordEviction(idx, true)
+					continue
+				}
 			}
 
 			if opts.OffloadTurnBudget > 0 && activeRetainedBytes > 0 && activeRetainedBytes+loc.b64Len > opts.OffloadTurnBudget {
@@ -404,19 +396,9 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 			}
 
 			activeRetainedBytes += loc.b64Len
-			seenActiveKeys[dkey] = struct{}{}
-		}
-	}
-
-	// Count surviving trims accurately (exclude any trimmed item later evicted in Phase 3).
-	for _, ts := range directTrim {
-		trimmedCount++
-		savedTrimApprox += int64(ts.savedB64)
-	}
-	for _, tm := range frTrimSet {
-		for _, ts := range tm {
-			trimmedCount++
-			savedTrimApprox += int64(ts.savedB64)
+			if mayHaveDup {
+				seenActiveKeys[dkey] = struct{}{}
+			}
 		}
 	}
 
@@ -424,6 +406,39 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 		return MediaProcessResult{
 			Body:          raw,
 			TrimCacheHits: trimCacheHits,
+		}
+	}
+
+	frEvictSet := map[partCoord]map[int]mediaLocation{}
+	directEvict := map[partCoord]mediaLocation{}
+	frTrimSet := map[partCoord]map[int]trimmedPartSpec{}
+	directTrim := map[partCoord]trimmedPartSpec{}
+	dirtyContents := map[int]bool{}
+
+	for _, loc := range locations {
+		if !loc.evicted && loc.trim == nil {
+			continue
+		}
+		dirtyContents[loc.contentIdx] = true
+		coord := partCoord{ci: loc.contentIdx, pi: loc.partIdx}
+		if loc.evicted {
+			if loc.funcPartIdx < 0 {
+				directEvict[coord] = loc
+			} else {
+				if frEvictSet[coord] == nil {
+					frEvictSet[coord] = map[int]mediaLocation{}
+				}
+				frEvictSet[coord][loc.funcPartIdx] = loc
+			}
+			continue
+		}
+		if loc.funcPartIdx < 0 {
+			directTrim[coord] = *loc.trim
+		} else {
+			if frTrimSet[coord] == nil {
+				frTrimSet[coord] = map[int]trimmedPartSpec{}
+			}
+			frTrimSet[coord][loc.funcPartIdx] = *loc.trim
 		}
 	}
 
@@ -490,40 +505,64 @@ func isVideoMIME(mime string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mime)), "video/")
 }
 
-func decodeJSONStringFast(raw json.RawMessage) (string, bool) {
-	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' && bytes.IndexByte(raw[1:len(raw)-1], '\\') < 0 {
-		return string(raw[1 : len(raw)-1]), true
+func decodeJSONBytesFast(raw json.RawMessage, unescaped bool) ([]byte, bool) {
+	if unescaped && len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		return raw[1 : len(raw)-1], true
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", false
+		return nil, false
 	}
-	return s, true
+	return []byte(s), true
 }
 
-func computeMediaDedupKey(mimeType string, dataRaw json.RawMessage, trimmedB64 string, partMap map[string]json.RawMessage) [32]byte {
+func computeMediaDedupKey(loc *mediaLocation) [32]byte {
 	h := sha256.New()
-	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(mimeType))))
+	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(loc.mimeType))))
 	_, _ = h.Write([]byte{0})
-	if trimmedB64 != "" {
-		_, _ = h.Write([]byte(trimmedB64))
+	if loc.trim != nil {
+		_, _ = h.Write([]byte(loc.trim.trimmedB64))
+	} else if decoded, ok := decodeJSONBytesFast(loc.dataRaw, loc.dataUnescaped); ok {
+		_, _ = h.Write(decoded)
 	} else {
-		_, _ = h.Write(dataRaw)
+		_, _ = h.Write(loc.dataRaw)
 	}
 	_, _ = h.Write([]byte{0})
-	// Include companion metadata keys in deterministic sorted order so two calls with
-	// different videoMetadata windows (e.g. when ffmpeg is unavailable) are never falsely merged.
+	// Include companion metadata keys in deterministic sorted order. For trimmed videos
+	// whose startOffset/endOffset will be stripped on serialization, hash only the
+	// surviving post-trim metadata so format-equivalent slices (e.g. "1s" vs "1.000s")
+	// deduplicate cleanly while untrimmed slices with different offsets never merge.
 	var presentKeys []string
 	for _, mk := range companionMediaMetadataKeys {
-		if _, ok := partMap[mk]; ok {
+		if _, ok := loc.partMap[mk]; ok {
 			presentKeys = append(presentKeys, mk)
 		}
 	}
 	slices.Sort(presentKeys)
 	for _, mk := range presentKeys {
+		if loc.trim != nil && loc.trim.stripOffsets && mk == loc.trim.metaKey {
+			var remKeys []string
+			for k := range loc.trim.metaMap {
+				if !isVideoOffsetKey(k) {
+					remKeys = append(remKeys, k)
+				}
+			}
+			if len(remKeys) == 0 {
+				continue
+			}
+			slices.Sort(remKeys)
+			_, _ = h.Write([]byte("videoMetadata="))
+			for _, k := range remKeys {
+				_, _ = h.Write([]byte(k))
+				_, _ = h.Write([]byte{'='})
+				_, _ = h.Write(loc.trim.metaMap[k])
+				_, _ = h.Write([]byte{0})
+			}
+			continue
+		}
 		_, _ = h.Write([]byte(mk))
 		_, _ = h.Write([]byte{'='})
-		_, _ = h.Write(partMap[mk])
+		_, _ = h.Write(loc.partMap[mk])
 		_, _ = h.Write([]byte{0})
 	}
 	var sum [32]byte
@@ -728,31 +767,26 @@ func hasRealUserPromptPart(parts []map[string]json.RawMessage) bool {
 	return false
 }
 
-// jsonStringLen measures the decoded byte length of a JSON string without allocating
-// a multi-megabyte heap string on clean base64 payloads.
-type jsonStringLen int
-
-func (l *jsonStringLen) UnmarshalJSON(b []byte) error {
-	if bytes.Equal(b, []byte("null")) {
-		*l = 0
-		return nil
+// measureJSONString returns the decoded byte length of a JSON string without
+// allocating a multi-megabyte heap string on clean base64 payloads.
+func measureJSONString(raw json.RawMessage) (n int, unescaped bool, ok bool) {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return 0, false, false
 	}
-	if len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' && bytes.IndexByte(b[1:len(b)-1], '\\') < 0 {
-		*l = jsonStringLen(len(b) - 2)
-		return nil
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' && bytes.IndexByte(raw[1:len(raw)-1], '\\') < 0 {
+		return len(raw) - 2, true, true
 	}
 	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return err
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return 0, false, false
 	}
-	*l = jsonStringLen(len(s))
-	return nil
+	return len(s), false, true
 }
 
-func inspectInlineBlob(partMap map[string]json.RawMessage) (mimeType string, b64Len int, dataRaw json.RawMessage, ok bool) {
+func inspectInlineBlob(partMap map[string]json.RawMessage) (mimeType string, b64Len int, dataRaw json.RawMessage, dataUnescaped bool, ok bool) {
 	_, blobRaw, exists := lookupEitherKey(partMap, "inlineData", "inline_data")
 	if !exists {
-		return "", 0, nil, false
+		return "", 0, nil, false, false
 	}
 	var blob struct {
 		MimeType  string          `json:"mimeType"`
@@ -760,13 +794,13 @@ func inspectInlineBlob(partMap map[string]json.RawMessage) (mimeType string, b64
 		Data      json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(blobRaw, &blob); err != nil || len(blob.Data) == 0 {
-		return "", 0, nil, false
+		return "", 0, nil, false, false
 	}
-	var strLen jsonStringLen
-	if err := strLen.UnmarshalJSON(blob.Data); err != nil || strLen <= 0 {
-		return "", 0, nil, false
+	n, unescaped, valid := measureJSONString(blob.Data)
+	if !valid || n <= 0 {
+		return "", 0, nil, false, false
 	}
-	return cmp.Or(blob.MimeType, blob.MimeSnake, "application/octet-stream"), int(strLen), blob.Data, true
+	return cmp.Or(blob.MimeType, blob.MimeSnake, "application/octet-stream"), n, blob.Data, unescaped, true
 }
 
 func unquoteRoleOrText(raw json.RawMessage) string {
