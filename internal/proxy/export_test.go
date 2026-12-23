@@ -64,3 +64,10 @@ func (s *Server) SetTransportDialContextForTest(fn func(ctx context.Context, net
 		tr.DialContext = fn
 	})
 }
+
+// NewVideoTrimmerForTest constructs a VideoTrimmer with an injected trim hook.
+func NewVideoTrimmerForTest(hook func(ctx context.Context, rawVideo []byte, spec VideoMetadataSpec) ([]byte, error)) *VideoTrimmer {
+	vt := NewVideoTrimmer("ffmpeg")
+	vt.testHook = hook
+	return vt
+}

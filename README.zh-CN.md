@@ -8,7 +8,8 @@
 
 - **流式 gzip + HTTP/2**：`< 9 KiB`/请求压缩（3.2x–4x），多会话复用 HTTP/2。
 - **零证书遥测阻断**：禁用 ACP 遥测，`HTTPS_PROXY` 对 `play.googleapis.com` 回 `403`。
-- **历史媒体卸载**：`--offload-media` 将旧回合 `inlineData` 换为 `read_file` 提示。
+- **历史媒体卸载与去重**：`--offload-media` 将旧回合 `inlineData` 换为 `read_file` 提示，并对当前回合重复媒体去重及按 `--offload-turn-budget` 控上限。
+- **视频切片裁切**：`--trim-video` 调用本机可选 `ffmpeg`（带内存 LRU 缓存），按 `videoMetadata` 的时间窗、帧率与图层裁切重编码 `video/*`，避免每次看 1 秒片段反复上传整段原始 MP4。
 - **子代理档位覆写**：`--tier-pro` / `--tier-flash` / `--tier-flash-lite` 将已授权模型 ID 置顶到 `tieredModelIds` 并保留云端回退顺位。
 - **单文件零留存**：纯 Go 标准库，不记录或落盘令牌、请求头、提示词与响应。
 
@@ -37,7 +38,9 @@ agy-proxy serve         # 常驻模式（agy-proxy status 查统计）
 - `--listen`（`127.0.0.1:18320`）：监听与探测地址
 - `--gzip-level`（`-1`）：压缩级别（`-1` L6、`0` 关、`1`–`9`）
 - `--block-telemetry`（`true`）：拦截 `play.googleapis.com` 与 ACP 遥测
-- `--offload-media`（`false`）：卸载旧回合 `inlineData`
+- `--offload-media`（`false`）：卸载旧回合 `inlineData` 并对活跃回合重复媒体去重
+- `--offload-turn-budget`（`33554432`）：活跃回合内最多保留的 Base64 媒体字节数
+- `--trim-video`（`false`）：调用本机 `ffmpeg` 按 `videoMetadata` 裁切/降帧 `video/*` 内联数据
 - `--tier-pro` / `--tier-flash` / `--tier-flash-lite`（空）：将模型 ID 置顶到对应 `tieredModelIds` 顺位
 - `--response-header-timeout` / `--sse-idle-timeout`（`0`）：单流响应头等待与 SSE 空闲超时（`0` 禁用）
 - `--upstream-proxy`（自动）：外部 `http`/`https`/`socks5` 代理

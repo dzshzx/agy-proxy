@@ -52,6 +52,8 @@ type Snapshot struct {
 	BlockTelemetry          bool          `json:"block_telemetry"`
 	OffloadMedia            bool          `json:"offload_media"`
 	OffloadKeepTurns        int           `json:"offload_keep_turns"`
+	OffloadTurnBudget       int           `json:"offload_turn_budget,omitempty"`
+	TrimVideo               bool          `json:"trim_video,omitempty"`
 	ResponseHeaderTimeoutMs int64         `json:"response_header_timeout_ms,omitempty"`
 	SSEIdleTimeoutMs        int64         `json:"sse_idle_timeout_ms,omitempty"`
 	TierOverrides           TierOverrides `json:"tier_overrides,omitzero"`
@@ -63,7 +65,12 @@ type Snapshot struct {
 	CompressionRatio        float64       `json:"compression_ratio"`
 	MediaOffloadRequests    uint64        `json:"media_offload_requests"`
 	MediaOffloadItems       uint64        `json:"media_offload_items"`
+	MediaDedupItems         uint64        `json:"media_dedup_items,omitempty"`
 	SavedOffloadBytes       uint64        `json:"saved_offload_bytes"`
+	VideoTrimRequests       uint64        `json:"video_trim_requests,omitempty"`
+	VideoTrimItems          uint64        `json:"video_trim_items,omitempty"`
+	VideoTrimCacheHits      uint64        `json:"video_trim_cache_hits,omitempty"`
+	SavedVideoTrimBytes     uint64        `json:"saved_video_trim_bytes,omitempty"`
 	TierRewriteRequests     uint64        `json:"tier_rewrite_requests"`
 	TelemetryBlockedCount   uint64        `json:"telemetry_blocked_count"`
 	ConnectTunnelsTotal     uint64        `json:"connect_tunnels_total"`
@@ -79,7 +86,12 @@ type serverStats struct {
 	sentUploadBytes        atomic.Uint64
 	offloadRequests        atomic.Uint64
 	offloadItems           atomic.Uint64
+	offloadDedupItems      atomic.Uint64
 	offloadSavedBytes      atomic.Uint64
+	videoTrimRequests      atomic.Uint64
+	videoTrimItems         atomic.Uint64
+	videoTrimCacheHits     atomic.Uint64
+	videoTrimSavedBytes    atomic.Uint64
 	tierRewriteRequests    atomic.Uint64
 	telemetryBlocked       atomic.Uint64
 	connectTunnels         atomic.Uint64
@@ -95,6 +107,7 @@ type Server struct {
 	forwardTransport  *http.Transport
 	baseCancel        context.CancelFunc
 	blockedHosts      map[string]struct{}
+	videoTrimmer      *VideoTrimmer
 	unsupportedGzip   sync.Map // path -> bool (remembers any path returning HTTP 415 on gzip)
 	stats             serverStats
 	defaultDoneCb     DoneFunc
@@ -162,6 +175,11 @@ func Start(cfg Config, logger *log.Logger) (*Server, error) {
 		}
 	}
 
+	var trimmer *VideoTrimmer
+	if cfg.TrimVideo {
+		trimmer = NewVideoTrimmer(cfg.FFmpegBin)
+	}
+
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:               cfg,
@@ -170,6 +188,7 @@ func Start(cfg Config, logger *log.Logger) (*Server, error) {
 		forwardTransport:  fwdTr,
 		baseCancel:        baseCancel,
 		blockedHosts:      blocked,
+		videoTrimmer:      trimmer,
 		stats:             serverStats{startedAt: time.Now()},
 		logger:            logger,
 		activeTunnelConns: make(map[net.Conn]struct{}),
@@ -288,6 +307,8 @@ func (s *Server) Stats() Snapshot {
 		BlockTelemetry:          s.cfg.BlockTelemetry,
 		OffloadMedia:            s.cfg.OffloadMedia,
 		OffloadKeepTurns:        s.cfg.OffloadKeepTurns,
+		OffloadTurnBudget:       s.cfg.OffloadTurnBudget,
+		TrimVideo:               s.cfg.TrimVideo,
 		ResponseHeaderTimeoutMs: s.cfg.ResponseHeaderTimeout.Milliseconds(),
 		SSEIdleTimeoutMs:        s.cfg.SSEIdleTimeout.Milliseconds(),
 		TierOverrides:           s.cfg.TierOverrides.Clone(),
@@ -299,7 +320,12 @@ func (s *Server) Stats() Snapshot {
 		CompressionRatio:        ratio,
 		MediaOffloadRequests:    s.stats.offloadRequests.Load(),
 		MediaOffloadItems:       s.stats.offloadItems.Load(),
+		MediaDedupItems:         s.stats.offloadDedupItems.Load(),
 		SavedOffloadBytes:       s.stats.offloadSavedBytes.Load(),
+		VideoTrimRequests:       s.stats.videoTrimRequests.Load(),
+		VideoTrimItems:          s.stats.videoTrimItems.Load(),
+		VideoTrimCacheHits:      s.stats.videoTrimCacheHits.Load(),
+		SavedVideoTrimBytes:     s.stats.videoTrimSavedBytes.Load(),
 		TierRewriteRequests:     s.stats.tierRewriteRequests.Load(),
 		TelemetryBlockedCount:   s.stats.telemetryBlocked.Load(),
 		ConnectTunnelsTotal:     s.stats.connectTunnels.Load(),
@@ -396,7 +422,7 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 	contentLen := r.ContentLength
 	eligiblePayload := isCompressibleMethod(r.Method) && srcBody != nil && srcBody != http.NoBody && contentLen != 0 && r.Header.Get("Content-Encoding") == ""
 
-	if s.cfg.OffloadMedia && eligiblePayload && IsInferenceGeneratePath(r.URL.Path) {
+	if (s.cfg.OffloadMedia || s.cfg.TrimVideo) && eligiblePayload && IsInferenceGeneratePath(r.URL.Path) {
 		var rerr error
 		srcBody, contentLen, rerr = s.tryOffloadRequestBody(w, r)
 		if rerr != nil {
@@ -681,11 +707,33 @@ func (s *Server) tryOffloadRequestBody(w http.ResponseWriter, r *http.Request) (
 	}
 	_ = r.Body.Close()
 
-	res := OffloadHistoricalMedia(raw, s.cfg.OffloadKeepTurns, s.cfg.OffloadMinBytes, s.cfg.OffloadTurnBudget)
-	if res.Rewritten {
+	res := ProcessMediaPayload(r.Context(), raw, MediaProcessOptions{
+		OffloadMedia:      s.cfg.OffloadMedia,
+		OffloadKeepTurns:  s.cfg.OffloadKeepTurns,
+		OffloadMinBytes:   s.cfg.OffloadMinBytes,
+		OffloadTurnBudget: s.cfg.OffloadTurnBudget,
+		TrimVideo:         s.cfg.TrimVideo,
+		VideoTrimMinBytes: s.cfg.VideoTrimMinBytes,
+	}, s.videoTrimmer)
+	if res.OffloadedItems > 0 {
 		s.stats.offloadRequests.Add(1)
-		s.stats.offloadItems.Add(uint64(res.RemovedItems))
-		s.stats.offloadSavedBytes.Add(uint64(res.SavedBytes))
+		s.stats.offloadItems.Add(uint64(res.OffloadedItems))
+		if res.DedupItems > 0 {
+			s.stats.offloadDedupItems.Add(uint64(res.DedupItems))
+		}
+		if res.SavedOffload > 0 {
+			s.stats.offloadSavedBytes.Add(uint64(res.SavedOffload))
+		}
+	}
+	if res.TrimmedItems > 0 {
+		s.stats.videoTrimRequests.Add(1)
+		s.stats.videoTrimItems.Add(uint64(res.TrimmedItems))
+		if res.SavedTrim > 0 {
+			s.stats.videoTrimSavedBytes.Add(uint64(res.SavedTrim))
+		}
+	}
+	if res.TrimCacheHits > 0 {
+		s.stats.videoTrimCacheHits.Add(uint64(res.TrimCacheHits))
 	}
 	return io.NopCloser(bytes.NewReader(res.Body)), int64(len(res.Body)), nil
 }

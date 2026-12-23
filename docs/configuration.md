@@ -29,10 +29,13 @@ All proxy flags accept a matching `AGY_PROXY_*` environment variable (CLI flags 
 | `--gzip-level` | `AGY_PROXY_GZIP_LEVEL` | `-1` | Gzip level: `-1` (default level 6), `0` (off), `1` (fastest) to `9` (best) |
 | `--gzip-min-bytes` | `AGY_PROXY_GZIP_MIN_BYTES` | `1024` | Minimum request body size in bytes to compress |
 | `--block-telemetry` | `AGY_PROXY_BLOCK_TELEMETRY` | `true` | Reject `CONNECT play.googleapis.com:443` with `403` and append `--disable-telemetry` to `agy acp` |
-| `--offload-media` | `AGY_PROXY_OFFLOAD_MEDIA` | `false` | Strip historical `inlineData` (video, image, audio) from completed prior user turns |
+| `--offload-media` | `AGY_PROXY_OFFLOAD_MEDIA` | `false` | Strip historical `inlineData` (video, image, audio) from completed prior user turns and deduplicate identical active-turn inline media |
 | `--offload-keep-turns` | `AGY_PROXY_OFFLOAD_KEEP_TURNS` | `1` | Number of recent active user turns that keep inline media intact |
 | `--offload-min-bytes` | `AGY_PROXY_OFFLOAD_MIN_BYTES` | `4096` | Minimum Base64 byte length eligible for historical offloading |
 | `--offload-turn-budget` | `AGY_PROXY_OFFLOAD_TURN_BUDGET` | `33554432` | Maximum Base64 media bytes kept within active turns (32 MiB; oldest evicted first, `0` disables eviction) |
+| `--trim-video` | `AGY_PROXY_TRIM_VIDEO` | `false` | Trim/resample `video/*` `inlineData` to its `videoMetadata` window, `fps`, and `contentLayers` using local `ffmpeg` with an in-memory LRU cache (falls back gracefully when `ffmpeg` is absent) |
+| `--trim-video-min-bytes` | `AGY_PROXY_TRIM_VIDEO_MIN_BYTES` | `262144` | Minimum raw video byte size eligible for `--trim-video` (256 KiB) |
+| `--ffmpeg` | `AGY_PROXY_FFMPEG` | `ffmpeg` | Path or binary name for `ffmpeg` used by `--trim-video` |
 | `--tier-pro` | `AGY_PROXY_TIER_PRO` | empty | Comma-separated model IDs prepended to `tieredModelIds.pro` in `:fetchAvailableModels` responses (cloud fallbacks preserved) |
 | `--tier-flash` | `AGY_PROXY_TIER_FLASH` | empty | Comma-separated model IDs prepended to `tieredModelIds.flash` in `:fetchAvailableModels` responses (cloud fallbacks preserved) |
 | `--tier-flash-lite` | `AGY_PROXY_TIER_FLASH_LITE` | empty | Comma-separated model IDs prepended to `tieredModelIds.flashLite` in `:fetchAvailableModels` responses (cloud fallbacks preserved) |
@@ -51,8 +54,8 @@ Wrapper-only options (applicable to `exec` / default mode):
 
 When running in wrapper mode without `--standalone`, `agy-proxy` probes `/_agy_proxy/status` at `--listen` (80 ms timeout):
 
-- If no behavior-changing CLI flags are passed (`--agy`, `--standalone`, and `--listen` do not block reuse) and any explicitly set compatibility-checked `AGY_PROXY_*` variables (`AGY_PROXY_UPSTREAM`, `AGY_PROXY_UPSTREAM_PROXY`, `AGY_PROXY_GZIP_LEVEL`, `AGY_PROXY_GZIP_MIN_BYTES`, `AGY_PROXY_BLOCK_TELEMETRY`, `AGY_PROXY_OFFLOAD_MEDIA`, `AGY_PROXY_OFFLOAD_KEEP_TURNS`, `AGY_PROXY_TIER_PRO`, `AGY_PROXY_TIER_FLASH`, `AGY_PROXY_TIER_FLASH_LITE`, `AGY_PROXY_RESPONSE_HEADER_TIMEOUT`, `AGY_PROXY_SSE_IDLE_TIMEOUT`) match the daemon's active configuration, the wrapper reuses the running daemon and inherits its settings.
-- If behavior-changing CLI flags are passed, or any of those compatibility-checked variables differs from the daemon (or `AGY_PROXY_STANDALONE=true`), `agy-proxy` spawns an in-process proxy on `127.0.0.1:0` instead. Note that `AGY_PROXY_OFFLOAD_MIN_BYTES`, `AGY_PROXY_OFFLOAD_TURN_BUDGET`, and `AGY_PROXY_LOG_REQUESTS` are not checked during daemon reuse; pass the corresponding CLI flag or `--standalone` to override a running daemon.
+- If no behavior-changing CLI flags are passed (`--agy`, `--standalone`, and `--listen` do not block reuse) and any explicitly set compatibility-checked `AGY_PROXY_*` variables (`AGY_PROXY_UPSTREAM`, `AGY_PROXY_UPSTREAM_PROXY`, `AGY_PROXY_GZIP_LEVEL`, `AGY_PROXY_GZIP_MIN_BYTES`, `AGY_PROXY_BLOCK_TELEMETRY`, `AGY_PROXY_OFFLOAD_MEDIA`, `AGY_PROXY_OFFLOAD_KEEP_TURNS`, `AGY_PROXY_OFFLOAD_TURN_BUDGET`, `AGY_PROXY_TRIM_VIDEO`, `AGY_PROXY_TIER_PRO`, `AGY_PROXY_TIER_FLASH`, `AGY_PROXY_TIER_FLASH_LITE`, `AGY_PROXY_RESPONSE_HEADER_TIMEOUT`, `AGY_PROXY_SSE_IDLE_TIMEOUT`) match the daemon's active configuration, the wrapper reuses the running daemon and inherits its settings.
+- If behavior-changing CLI flags are passed, or any of those compatibility-checked variables differs from the daemon (or `AGY_PROXY_STANDALONE=true`), `agy-proxy` spawns an in-process proxy on `127.0.0.1:0` instead. Note that `AGY_PROXY_OFFLOAD_MIN_BYTES`, `AGY_PROXY_TRIM_VIDEO_MIN_BYTES`, `AGY_PROXY_FFMPEG`, and `AGY_PROXY_LOG_REQUESTS` are not checked during daemon reuse; pass the corresponding CLI flag or `--standalone` to override a running daemon.
 - Wildcard daemon addresses (`:18320`, `0.0.0.0:18320`, `[::]:18320`) are normalized to loopback (`127.0.0.1` / `::1`) when injecting `CLOUD_CODE_URL` and `HTTPS_PROXY` into child processes.
 
 ## Shim management and proxy inheritance

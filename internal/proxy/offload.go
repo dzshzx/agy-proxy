@@ -3,8 +3,11 @@ package proxy
 import (
 	"bytes"
 	"cmp"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -12,7 +15,28 @@ type OffloadResult struct {
 	Body         []byte
 	Rewritten    bool
 	RemovedItems int
+	DedupItems   int
 	SavedBytes   int64
+}
+
+type MediaProcessOptions struct {
+	OffloadMedia      bool
+	OffloadKeepTurns  int
+	OffloadMinBytes   int
+	OffloadTurnBudget int
+	TrimVideo         bool
+	VideoTrimMinBytes int
+}
+
+type MediaProcessResult struct {
+	Body           []byte
+	Rewritten      bool
+	OffloadedItems int
+	DedupItems     int
+	SavedOffload   int64
+	TrimmedItems   int
+	TrimCacheHits  int
+	SavedTrim      int64
 }
 
 var (
@@ -46,7 +70,19 @@ type mediaLocation struct {
 	funcPartIdx int // -1 for direct Part.inlineData, >= 0 for FunctionResponse.parts[k].inlineData
 	mimeType    string
 	b64Len      int
+	origB64Len  int
 	turnIdx     int
+	partMap     map[string]json.RawMessage
+	dataRaw     json.RawMessage
+	dedupReason bool
+}
+
+type trimmedPartSpec struct {
+	trimmedB64   string
+	metaKey      string
+	metaMap      map[string]json.RawMessage
+	stripOffsets bool
+	savedB64     int
 }
 
 type partCoord struct {
@@ -60,19 +96,42 @@ type parsedFuncResp struct {
 	frParts []map[string]json.RawMessage
 }
 
-// OffloadHistoricalMedia strips large inlineData blobs from completed prior user turns
-// (and, when turnBudget > 0, evicts the oldest inline media exceeding the active turn's
-// byte budget while preserving the newest media items). Non-media turns and untouched JSON
-// subtrees remain verbatim json.RawMessage slices so rewritten bytes stay deterministic
-// across subsequent turns, allowing server-side prefix KV caches to re-stabilize.
+// OffloadHistoricalMedia strips large inlineData blobs from completed prior user turns,
+// deduplicates identical active-turn inline media, and (when turnBudget > 0) evicts the
+// oldest inline media exceeding the active turn's byte budget while preserving the newest
+// media items. Non-media turns and untouched JSON subtrees remain verbatim json.RawMessage
+// slices so rewritten bytes stay deterministic across subsequent turns.
 func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) OffloadResult {
-	if !hasMediaNeedle(raw) {
-		return OffloadResult{Body: raw}
+	res := ProcessMediaPayload(context.Background(), raw, MediaProcessOptions{
+		OffloadMedia:      true,
+		OffloadKeepTurns:  keepTurns,
+		OffloadMinBytes:   minBytes,
+		OffloadTurnBudget: turnBudget,
+	}, nil)
+	return OffloadResult{
+		Body:         res.Body,
+		Rewritten:    res.Rewritten,
+		RemovedItems: res.OffloadedItems,
+		DedupItems:   res.DedupItems,
+		SavedBytes:   res.SavedOffload,
+	}
+}
+
+// ProcessMediaPayload performs single-pass media governance on :generateContent and
+// :streamGenerateContent payloads:
+//  1. Evict completed prior-turn inlineData (when OffloadMedia is enabled) before any transcoding.
+//  2. Trim/resample surviving active-turn video/* blobs using ffmpeg (when TrimVideo is enabled),
+//     updating effective sizes before budget enforcement.
+//  3. Deduplicate exact duplicate active-turn inlineData and enforce OffloadTurnBudget using
+//     post-trim sizes (when OffloadMedia is enabled).
+func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptions, trimmer *VideoTrimmer) MediaProcessResult {
+	if (!opts.OffloadMedia && !opts.TrimVideo) || !hasMediaNeedle(raw) {
+		return MediaProcessResult{Body: raw}
 	}
 
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &top); err != nil {
-		return OffloadResult{Body: raw}
+		return MediaProcessResult{Body: raw}
 	}
 
 	// Support both Cloud Code v1internal envelope {"request":{"contents":[...]}}
@@ -86,14 +145,17 @@ func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) Off
 	}
 	if !wrappedInRequest {
 		if top["contents"] == nil || !hasMediaNeedle(top["contents"]) {
-			return OffloadResult{Body: raw}
+			return MediaProcessResult{Body: raw}
 		}
 		reqMap = top
 	}
 
 	var rawContents []json.RawMessage
-	if err := json.Unmarshal(reqMap["contents"], &rawContents); err != nil || len(rawContents) <= 1 {
-		return OffloadResult{Body: raw}
+	if err := json.Unmarshal(reqMap["contents"], &rawContents); err != nil || len(rawContents) == 0 {
+		return MediaProcessResult{Body: raw}
+	}
+	if !opts.TrimVideo && len(rawContents) <= 1 {
+		return MediaProcessResult{Body: raw}
 	}
 
 	parsedContents := make([]map[string]json.RawMessage, len(rawContents))
@@ -106,7 +168,7 @@ func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) Off
 	for ci, cRaw := range rawContents {
 		var cMap map[string]json.RawMessage
 		if err := json.Unmarshal(cRaw, &cMap); err != nil {
-			return OffloadResult{Body: raw}
+			return MediaProcessResult{Body: raw}
 		}
 		role := unquoteRoleOrText(cMap["role"])
 
@@ -119,7 +181,7 @@ func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) Off
 		var parts []map[string]json.RawMessage
 		if hasMedia || hasFuncCall || needPromptCheck {
 			if err := json.Unmarshal(cMap["parts"], &parts); err != nil && hasMedia {
-				return OffloadResult{Body: raw}
+				return MediaProcessResult{Body: raw}
 			}
 		}
 
@@ -142,14 +204,17 @@ func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) Off
 		parsedParts[ci] = parts
 
 		for pi, pm := range parts {
-			if mime, b64Len, ok := inspectInlineBlob(pm); ok && b64Len >= minBytes {
+			if mime, b64Len, dataRaw, ok := inspectInlineBlob(pm); ok {
 				locations = append(locations, mediaLocation{
 					contentIdx:  ci,
 					partIdx:     pi,
 					funcPartIdx: -1,
 					mimeType:    mime,
 					b64Len:      b64Len,
+					origB64Len:  b64Len,
 					turnIdx:     currentTurn,
+					partMap:     pm,
+					dataRaw:     dataRaw,
 				})
 			}
 			if frs := parseMediaFunctionResponses(pm); len(frs) > 0 {
@@ -157,14 +222,17 @@ func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) Off
 				cachedFRs[coord] = frs
 				for _, fr := range frs {
 					for fpi, fpm := range fr.frParts {
-						if mime, b64Len, ok := inspectInlineBlob(fpm); ok && b64Len >= minBytes {
+						if mime, b64Len, dataRaw, ok := inspectInlineBlob(fpm); ok {
 							locations = append(locations, mediaLocation{
 								contentIdx:  ci,
 								partIdx:     pi,
 								funcPartIdx: fpi,
 								mimeType:    mime,
 								b64Len:      b64Len,
+								origB64Len:  b64Len,
 								turnIdx:     currentTurn,
+								partMap:     fpm,
+								dataRaw:     dataRaw,
 							})
 						}
 					}
@@ -174,54 +242,189 @@ func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) Off
 	}
 
 	if len(locations) == 0 {
-		return OffloadResult{Body: raw}
+		return MediaProcessResult{Body: raw}
 	}
 
 	totalTurns := currentTurn + 1
-	activeStartTurn := max(totalTurns-keepTurns, 0)
+	activeStartTurn := max(totalTurns-opts.OffloadKeepTurns, 0)
 	lastContentIdx := len(rawContents) - 1
 
 	frEvictSet := map[partCoord]map[int]mediaLocation{}
 	directEvict := map[partCoord]mediaLocation{}
+	frTrimSet := map[partCoord]map[int]trimmedPartSpec{}
+	directTrim := map[partCoord]trimmedPartSpec{}
 	dirtyContents := map[int]bool{}
-	removedCount := 0
-	activeRetainedBytes := 0
-	keptAtLeastOneInLastContent := false
 
-	recordEviction := func(loc mediaLocation) {
+	evictedIdx := make([]bool, len(locations))
+	removedCount := 0
+	dedupCount := 0
+	trimmedCount := 0
+	trimCacheHits := 0
+	var savedOffloadApprox int64
+	var savedTrimApprox int64
+
+	recordEviction := func(idx int, dedup bool) {
+		if evictedIdx[idx] {
+			return
+		}
+		evictedIdx[idx] = true
+		loc := locations[idx]
+		loc.dedupReason = dedup
 		removedCount++
+		if dedup {
+			dedupCount++
+		}
+		savedOffloadApprox += int64(loc.origB64Len)
 		dirtyContents[loc.contentIdx] = true
 		coord := partCoord{ci: loc.contentIdx, pi: loc.partIdx}
 		if loc.funcPartIdx < 0 {
 			directEvict[coord] = loc
+			delete(directTrim, coord)
 			return
 		}
 		if frEvictSet[coord] == nil {
 			frEvictSet[coord] = map[int]mediaLocation{}
 		}
 		frEvictSet[coord][loc.funcPartIdx] = loc
+		if tm := frTrimSet[coord]; tm != nil {
+			delete(tm, loc.funcPartIdx)
+		}
 	}
 
-	for idx := len(locations) - 1; idx >= 0; idx-- {
-		loc := locations[idx]
-		if loc.contentIdx == lastContentIdx && !keptAtLeastOneInLastContent {
-			keptAtLeastOneInLastContent = true
+	// Phase 1: Evict completed prior-turn media first so we never waste ffmpeg CPU on dead turns.
+	keptNewestInLast := false
+	if opts.OffloadMedia {
+		for idx := len(locations) - 1; idx >= 0; idx-- {
+			loc := locations[idx]
+			if loc.origB64Len < opts.OffloadMinBytes {
+				continue
+			}
+			if loc.contentIdx == lastContentIdx && !keptNewestInLast {
+				keptNewestInLast = true
+				continue
+			}
+			if loc.turnIdx < activeStartTurn {
+				recordEviction(idx, false)
+			}
+		}
+	}
+
+	// Phase 2: Trim/resample surviving video/* media items with videoMetadata.
+	if opts.TrimVideo && trimmer != nil {
+		minTrimB64 := (opts.VideoTrimMinBytes * 4) / 3
+		for idx := range locations {
+			if evictedIdx[idx] {
+				continue
+			}
+			loc := &locations[idx]
+			if !isVideoMIME(loc.mimeType) || loc.b64Len < minTrimB64 {
+				continue
+			}
+			metaKey, metaMap, spec, hasMeta := ParseVideoMetadata(loc.partMap)
+			if !hasMeta || !spec.Eligible() {
+				continue
+			}
+			origB64, ok := decodeJSONStringFast(loc.dataRaw)
+			if !ok || len(origB64) < minTrimB64 {
+				continue
+			}
+			trimmedB64, cacheHit, trimmed := trimmer.TrimBase64(ctx, origB64, spec)
+			if cacheHit {
+				trimCacheHits++
+			}
+			if !trimmed {
+				continue
+			}
+			saved := len(origB64) - len(trimmedB64)
+			tspec := trimmedPartSpec{
+				trimmedB64:   trimmedB64,
+				metaKey:      metaKey,
+				metaMap:      metaMap,
+				stripOffsets: spec.HasStart || spec.HasEnd,
+				savedB64:     saved,
+			}
+			loc.b64Len = len(trimmedB64)
+			loc.mimeType = "video/mp4"
+			dirtyContents[loc.contentIdx] = true
+			coord := partCoord{ci: loc.contentIdx, pi: loc.partIdx}
+			if loc.funcPartIdx < 0 {
+				directTrim[coord] = tspec
+			} else {
+				if frTrimSet[coord] == nil {
+					frTrimSet[coord] = map[int]trimmedPartSpec{}
+				}
+				frTrimSet[coord][loc.funcPartIdx] = tspec
+			}
+		}
+	}
+
+	// Phase 3: Deduplicate exact active-turn duplicates & enforce OffloadTurnBudget using post-trim sizes.
+	if opts.OffloadMedia {
+		activeRetainedBytes := 0
+		keptAtLeastOneInLastContent := false
+		seenActiveKeys := map[[32]byte]struct{}{}
+
+		for idx := len(locations) - 1; idx >= 0; idx-- {
+			if evictedIdx[idx] {
+				continue
+			}
+			loc := locations[idx]
+			if loc.origB64Len < opts.OffloadMinBytes {
+				continue
+			}
+
+			var trimmedData string
+			coord := partCoord{ci: loc.contentIdx, pi: loc.partIdx}
+			if loc.funcPartIdx < 0 {
+				if ts, ok := directTrim[coord]; ok {
+					trimmedData = ts.trimmedB64
+				}
+			} else if tm := frTrimSet[coord]; tm != nil {
+				if ts, ok := tm[loc.funcPartIdx]; ok {
+					trimmedData = ts.trimmedB64
+				}
+			}
+			dkey := computeMediaDedupKey(loc.mimeType, loc.dataRaw, trimmedData, loc.partMap)
+
+			if loc.contentIdx == lastContentIdx && !keptAtLeastOneInLastContent {
+				keptAtLeastOneInLastContent = true
+				activeRetainedBytes += loc.b64Len
+				seenActiveKeys[dkey] = struct{}{}
+				continue
+			}
+
+			if _, dup := seenActiveKeys[dkey]; dup {
+				recordEviction(idx, true)
+				continue
+			}
+
+			if opts.OffloadTurnBudget > 0 && activeRetainedBytes > 0 && activeRetainedBytes+loc.b64Len > opts.OffloadTurnBudget {
+				recordEviction(idx, false)
+				continue
+			}
+
 			activeRetainedBytes += loc.b64Len
-			continue
+			seenActiveKeys[dkey] = struct{}{}
 		}
-		if loc.turnIdx < activeStartTurn {
-			recordEviction(loc)
-			continue
-		}
-		if turnBudget > 0 && activeRetainedBytes > 0 && activeRetainedBytes+loc.b64Len > turnBudget {
-			recordEviction(loc)
-			continue
-		}
-		activeRetainedBytes += loc.b64Len
 	}
 
-	if removedCount == 0 {
-		return OffloadResult{Body: raw}
+	// Count surviving trims accurately (exclude any trimmed item later evicted in Phase 3).
+	for _, ts := range directTrim {
+		trimmedCount++
+		savedTrimApprox += int64(ts.savedB64)
+	}
+	for _, tm := range frTrimSet {
+		for _, ts := range tm {
+			trimmedCount++
+			savedTrimApprox += int64(ts.savedB64)
+		}
+	}
+
+	if removedCount == 0 && trimmedCount == 0 {
+		return MediaProcessResult{
+			Body:          raw,
+			TrimCacheHits: trimCacheHits,
+		}
 	}
 
 	// Build a composite tree containing verbatim json.RawMessage leaves for untouched subtrees
@@ -232,7 +435,7 @@ func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) Off
 			outContents[ci] = cRaw
 			continue
 		}
-		outContents[ci] = rewriteDirtyContent(ci, parsedContents[ci], parsedParts[ci], directEvict, frEvictSet, cachedFRs)
+		outContents[ci] = rewriteDirtyContent(ci, parsedContents[ci], parsedParts[ci], directEvict, directTrim, frEvictSet, frTrimSet, cachedFRs)
 	}
 
 	outReq := make(map[string]any, len(reqMap))
@@ -253,19 +456,79 @@ func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) Off
 
 	out, err := marshalCompactNoEscapeWithCap(outTop, min(len(raw), 4<<20))
 	if err != nil {
-		return OffloadResult{Body: raw}
+		return MediaProcessResult{Body: raw}
 	}
 
-	var saved int64
+	var totalSaved int64
 	if len(raw) > len(out) {
-		saved = int64(len(raw) - len(out))
+		totalSaved = int64(len(raw) - len(out))
 	}
-	return OffloadResult{
-		Body:         out,
-		Rewritten:    true,
-		RemovedItems: removedCount,
-		SavedBytes:   saved,
+	var savedOffload, savedTrim int64
+	switch {
+	case savedOffloadApprox > 0 && savedTrimApprox == 0:
+		savedOffload = totalSaved
+	case savedTrimApprox > 0 && savedOffloadApprox == 0:
+		savedTrim = totalSaved
+	case savedOffloadApprox+savedTrimApprox > 0:
+		savedTrim = min(savedTrimApprox, totalSaved)
+		savedOffload = totalSaved - savedTrim
 	}
+
+	return MediaProcessResult{
+		Body:           out,
+		Rewritten:      true,
+		OffloadedItems: removedCount,
+		DedupItems:     dedupCount,
+		SavedOffload:   savedOffload,
+		TrimmedItems:   trimmedCount,
+		TrimCacheHits:  trimCacheHits,
+		SavedTrim:      savedTrim,
+	}
+}
+
+func isVideoMIME(mime string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mime)), "video/")
+}
+
+func decodeJSONStringFast(raw json.RawMessage) (string, bool) {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' && bytes.IndexByte(raw[1:len(raw)-1], '\\') < 0 {
+		return string(raw[1 : len(raw)-1]), true
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func computeMediaDedupKey(mimeType string, dataRaw json.RawMessage, trimmedB64 string, partMap map[string]json.RawMessage) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(mimeType))))
+	_, _ = h.Write([]byte{0})
+	if trimmedB64 != "" {
+		_, _ = h.Write([]byte(trimmedB64))
+	} else {
+		_, _ = h.Write(dataRaw)
+	}
+	_, _ = h.Write([]byte{0})
+	// Include companion metadata keys in deterministic sorted order so two calls with
+	// different videoMetadata windows (e.g. when ffmpeg is unavailable) are never falsely merged.
+	var presentKeys []string
+	for _, mk := range companionMediaMetadataKeys {
+		if _, ok := partMap[mk]; ok {
+			presentKeys = append(presentKeys, mk)
+		}
+	}
+	slices.Sort(presentKeys)
+	for _, mk := range presentKeys {
+		_, _ = h.Write([]byte(mk))
+		_, _ = h.Write([]byte{'='})
+		_, _ = h.Write(partMap[mk])
+		_, _ = h.Write([]byte{0})
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 func rewriteDirtyContent(
@@ -273,28 +536,37 @@ func rewriteDirtyContent(
 	cMap map[string]json.RawMessage,
 	parts []map[string]json.RawMessage,
 	directEvict map[partCoord]mediaLocation,
+	directTrim map[partCoord]trimmedPartSpec,
 	frEvictSet map[partCoord]map[int]mediaLocation,
+	frTrimSet map[partCoord]map[int]trimmedPartSpec,
 	cachedFRs map[partCoord][]parsedFuncResp,
 ) map[string]any {
 	outParts := make([]any, len(parts))
 	for pi, pm := range parts {
 		coord := partCoord{ci: ci, pi: pi}
-		loc, hasDirect := directEvict[coord]
-		fpiMap, hasFR := frEvictSet[coord]
-		if !hasDirect && !hasFR {
+		loc, hasDirectEvict := directEvict[coord]
+		tSpec, hasDirectTrim := directTrim[coord]
+		fpiEvictMap, hasFREvict := frEvictSet[coord]
+		fpiTrimMap, hasFRTrim := frTrimSet[coord]
+		if !hasDirectEvict && !hasDirectTrim && !hasFREvict && !hasFRTrim {
 			outParts[pi] = pm
 			continue
 		}
 
-		partOut := make(map[string]any, len(pm)+1)
-		for k, v := range pm {
-			partOut[k] = v
+		var partOut map[string]any
+		if !hasDirectEvict && hasDirectTrim {
+			partOut = rewriteTrimmedVideoPart(pm, tSpec.trimmedB64, tSpec.metaKey, tSpec.metaMap, tSpec.stripOffsets)
+		} else {
+			partOut = make(map[string]any, len(pm)+1)
+			for k, v := range pm {
+				partOut[k] = v
+			}
+			if hasDirectEvict {
+				applyDirectPartEviction(partOut, pm["text"], loc)
+			}
 		}
-		if hasDirect {
-			applyDirectPartEviction(partOut, pm["text"], loc)
-		}
-		if hasFR {
-			applyFuncRespEviction(partOut, cachedFRs[coord], fpiMap)
+		if hasFREvict || hasFRTrim {
+			applyFuncRespRewrite(partOut, cachedFRs[coord], fpiEvictMap, fpiTrimMap)
 		}
 		outParts[pi] = partOut
 	}
@@ -313,28 +585,48 @@ func applyDirectPartEviction(partOut map[string]any, origTextRaw json.RawMessage
 	for _, metaKey := range companionMediaMetadataKeys {
 		delete(partOut, metaKey)
 	}
-	approxRawKiB := max((loc.b64Len*3/4)/1024, 1)
-	note := fmt.Sprintf("[Historical media (%s, ~%d KiB) offloaded by agy-proxy after prior turn; re-read original file if raw inspection is needed.]", loc.mimeType, approxRawKiB)
+	approxRawKiB := max((loc.origB64Len*3/4)/1024, 1)
+	var note string
+	if loc.dedupReason {
+		note = fmt.Sprintf("[Duplicate inline media (%s, ~%d KiB) deduplicated by agy-proxy; an identical copy is retained later in this request.]", loc.mimeType, approxRawKiB)
+	} else {
+		note = fmt.Sprintf("[Historical media (%s, ~%d KiB) offloaded by agy-proxy after prior turn; re-read original file if raw inspection is needed.]", loc.mimeType, approxRawKiB)
+	}
 	if existingText := unquoteRoleOrText(origTextRaw); existingText != "" {
 		note = existingText + "\n" + note
 	}
 	partOut["text"] = note
 }
 
-func applyFuncRespEviction(partOut map[string]any, frs []parsedFuncResp, fpiMap map[int]mediaLocation) {
+func applyFuncRespRewrite(
+	partOut map[string]any,
+	frs []parsedFuncResp,
+	fpiEvictMap map[int]mediaLocation,
+	fpiTrimMap map[int]trimmedPartSpec,
+) {
 	for _, fr := range frs {
-		kept := make([]map[string]json.RawMessage, 0, len(fr.frParts))
+		kept := make([]any, 0, len(fr.frParts))
 		evictedItems := 0
+		dedupItems := 0
 		evictedB64 := 0
+		trimmedHere := 0
 		for fpi, fpm := range fr.frParts {
-			if loc, drop := fpiMap[fpi]; drop {
+			if loc, drop := fpiEvictMap[fpi]; drop {
 				evictedItems++
-				evictedB64 += loc.b64Len
-			} else {
-				kept = append(kept, fpm)
+				if loc.dedupReason {
+					dedupItems++
+				}
+				evictedB64 += loc.origB64Len
+				continue
 			}
+			if ts, trim := fpiTrimMap[fpi]; trim {
+				trimmedHere++
+				kept = append(kept, rewriteTrimmedVideoPart(fpm, ts.trimmedB64, ts.metaKey, ts.metaMap, ts.stripOffsets))
+				continue
+			}
+			kept = append(kept, fpm)
 		}
-		if evictedItems == 0 {
+		if evictedItems == 0 && trimmedHere == 0 {
 			continue
 		}
 
@@ -348,20 +640,29 @@ func applyFuncRespEviction(partOut map[string]any, frs []parsedFuncResp, fpiMap 
 			frOut["parts"] = kept
 		}
 
-		var respMap map[string]json.RawMessage
-		if respRaw, hasResp := fr.frMap["response"]; hasResp {
-			_ = json.Unmarshal(respRaw, &respMap)
+		if evictedItems > 0 {
+			var respMap map[string]json.RawMessage
+			if respRaw, hasResp := fr.frMap["response"]; hasResp {
+				_ = json.Unmarshal(respRaw, &respMap)
+			}
+			respOut := make(map[string]any, len(respMap)+1)
+			for k, v := range respMap {
+				respOut[k] = v
+			}
+			approxKiB := max((evictedB64*3/4)/1024, 1)
+			if dedupItems == evictedItems {
+				respOut["_media_offloaded"] = fmt.Sprintf(
+					"Duplicate inline media (%d item(s), ~%d KiB) deduplicated by agy-proxy; an identical copy is retained later in this request.",
+					evictedItems, approxKiB,
+				)
+			} else {
+				respOut["_media_offloaded"] = fmt.Sprintf(
+					"Historical inline media (%d item(s), ~%d KiB) offloaded by agy-proxy after prior turn; call read_file again if visual/audio re-inspection is needed.",
+					evictedItems, approxKiB,
+				)
+			}
+			frOut["response"] = respOut
 		}
-		respOut := make(map[string]any, len(respMap)+1)
-		for k, v := range respMap {
-			respOut[k] = v
-		}
-		approxKiB := max((evictedB64*3/4)/1024, 1)
-		respOut["_media_offloaded"] = fmt.Sprintf(
-			"Historical inline media (%d item(s), ~%d KiB) offloaded by agy-proxy after prior turn; call read_file again if visual/audio re-inspection is needed.",
-			evictedItems, approxKiB,
-		)
-		frOut["response"] = respOut
 		partOut[fr.key] = frOut
 	}
 }
@@ -448,20 +749,24 @@ func (l *jsonStringLen) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-func inspectInlineBlob(partMap map[string]json.RawMessage) (mimeType string, b64Len int, ok bool) {
+func inspectInlineBlob(partMap map[string]json.RawMessage) (mimeType string, b64Len int, dataRaw json.RawMessage, ok bool) {
 	_, blobRaw, exists := lookupEitherKey(partMap, "inlineData", "inline_data")
 	if !exists {
-		return "", 0, false
+		return "", 0, nil, false
 	}
 	var blob struct {
-		MimeType  string        `json:"mimeType"`
-		MimeSnake string        `json:"mime_type"`
-		Data      jsonStringLen `json:"data"`
+		MimeType  string          `json:"mimeType"`
+		MimeSnake string          `json:"mime_type"`
+		Data      json.RawMessage `json:"data"`
 	}
-	if err := json.Unmarshal(blobRaw, &blob); err != nil || blob.Data <= 0 {
-		return "", 0, false
+	if err := json.Unmarshal(blobRaw, &blob); err != nil || len(blob.Data) == 0 {
+		return "", 0, nil, false
 	}
-	return cmp.Or(blob.MimeType, blob.MimeSnake, "application/octet-stream"), int(blob.Data), true
+	var strLen jsonStringLen
+	if err := strLen.UnmarshalJSON(blob.Data); err != nil || strLen <= 0 {
+		return "", 0, nil, false
+	}
+	return cmp.Or(blob.MimeType, blob.MimeSnake, "application/octet-stream"), int(strLen), blob.Data, true
 }
 
 func unquoteRoleOrText(raw json.RawMessage) string {

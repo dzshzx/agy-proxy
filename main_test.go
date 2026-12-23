@@ -513,3 +513,64 @@ func TestStreamTimeoutEnvParsingAndDaemonReuse(t *testing.T) {
 		t.Fatal("expected mismatched AGY_PROXY_SSE_IDLE_TIMEOUT to bypass daemon")
 	}
 }
+
+func TestDaemonTrimVideoAndTurnBudgetReuse(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	t.Cleanup(upstream.Close)
+
+	daemon, _ := startTestDaemonWithFakeAgy(t, upstream.URL, func(cfg *proxy.Config) {
+		cfg.OffloadMedia = true
+		cfg.OffloadTurnBudget = 8 << 20
+		cfg.TrimVideo = true
+	})
+
+	var out, errBuf bytes.Buffer
+	if code := runMain([]string{"agy-proxy", "status", "--addr", daemon.Addr()}, &out, &errBuf); code != 0 {
+		t.Fatalf("status failed: %s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), "trim_video=true") || !strings.Contains(out.String(), "Video Trimmed:") {
+		t.Fatalf("expected trim_video and Video Trimmed in status output, got:\n%s", out.String())
+	}
+
+	// Matching env vars reuse daemon.
+	prevReqs := daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_OFFLOAD_MEDIA", "true")
+	t.Setenv("AGY_PROXY_OFFLOAD_TURN_BUDGET", "8388608")
+	t.Setenv("AGY_PROXY_TRIM_VIDEO", "true")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("matching media governance env exec failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal <= prevReqs {
+		t.Fatal("expected matching AGY_PROXY_TRIM_VIDEO and AGY_PROXY_OFFLOAD_TURN_BUDGET to reuse daemon")
+	}
+
+	// Mismatched AGY_PROXY_TRIM_VIDEO bypasses daemon.
+	prevReqs = daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_TRIM_VIDEO", "false")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("mismatched trim_video env exec failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal != prevReqs {
+		t.Fatal("expected mismatched AGY_PROXY_TRIM_VIDEO to bypass daemon")
+	}
+
+	// Mismatched AGY_PROXY_OFFLOAD_TURN_BUDGET bypasses daemon.
+	t.Setenv("AGY_PROXY_TRIM_VIDEO", "true")
+	t.Setenv("AGY_PROXY_OFFLOAD_TURN_BUDGET", "16777216")
+	prevReqs = daemon.Stats().RequestsTotal
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("mismatched turn_budget env exec failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal != prevReqs {
+		t.Fatal("expected mismatched AGY_PROXY_OFFLOAD_TURN_BUDGET to bypass daemon")
+	}
+}

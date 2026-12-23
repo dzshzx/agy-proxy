@@ -20,6 +20,7 @@ const (
 	DefaultOffloadMinBytes   = 4096
 	DefaultOffloadTurnBudget = 32 << 20 // 32 MiB of base64 media within active turns
 	DefaultOffloadMaxBody    = 256 << 20
+	DefaultFFmpegBin         = "ffmpeg"
 	StatusPath               = "/_agy_proxy/status"
 
 	EnvSavedUpstreamProxy = "AGY_PROXY_SAVED_UPSTREAM"
@@ -42,6 +43,9 @@ type Config struct {
 	OffloadMinBytes       int
 	OffloadTurnBudget     int
 	OffloadMaxBody        int
+	TrimVideo             bool
+	VideoTrimMinBytes     int
+	FFmpegBin             string
 	TierOverrides         TierOverrides
 	LogRequests           bool
 	DialTimeout           time.Duration
@@ -63,6 +67,9 @@ func DefaultConfig() Config {
 		OffloadMinBytes:   DefaultOffloadMinBytes,
 		OffloadTurnBudget: DefaultOffloadTurnBudget,
 		OffloadMaxBody:    DefaultOffloadMaxBody,
+		TrimVideo:         false,
+		VideoTrimMinBytes: DefaultVideoTrimMinBytes,
+		FFmpegBin:         DefaultFFmpegBin,
 		DialTimeout:       20 * time.Second,
 	}
 }
@@ -237,6 +244,15 @@ func (c *Config) Validate(actualListenAddr string) error {
 	}
 	if c.OffloadMaxBody <= 0 {
 		c.OffloadMaxBody = DefaultOffloadMaxBody
+	}
+	if c.OffloadTurnBudget < 0 {
+		c.OffloadTurnBudget = 0
+	}
+	if c.VideoTrimMinBytes < 0 {
+		c.VideoTrimMinBytes = 0
+	}
+	if strings.TrimSpace(c.FFmpegBin) == "" {
+		c.FFmpegBin = DefaultFFmpegBin
 	}
 	if c.DialTimeout <= 0 {
 		c.DialTimeout = 20 * time.Second

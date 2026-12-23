@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -103,9 +104,13 @@ Common Proxy Flags (also configurable via AGY_PROXY_* env vars):
   --gzip-level INT           Gzip level: -1 (default), 0 (off), 1 (fastest) .. 9 (best) (AGY_PROXY_GZIP_LEVEL)
   --gzip-min-bytes INT       Minimum request body bytes to compress (default %d; AGY_PROXY_GZIP_MIN_BYTES)
   --block-telemetry BOOL     Reject play.googleapis.com CONNECT with 403 & pass --disable-telemetry to acp (default true; AGY_PROXY_BLOCK_TELEMETRY)
-  --offload-media BOOL       Strip historical inlineData (video/image/audio) from completed turns (default false; AGY_PROXY_OFFLOAD_MEDIA)
+  --offload-media BOOL       Strip historical inlineData (video/image/audio) from completed turns & deduplicate active-turn repeats (default false; AGY_PROXY_OFFLOAD_MEDIA)
   --offload-keep-turns INT   Active user turns to keep inline media intact (default %d; AGY_PROXY_OFFLOAD_KEEP_TURNS)
   --offload-min-bytes INT    Minimum base64 size to offload (default %d; AGY_PROXY_OFFLOAD_MIN_BYTES)
+  --offload-turn-budget INT  Max base64 media bytes within active turns, 0 disables (default %d; AGY_PROXY_OFFLOAD_TURN_BUDGET)
+  --trim-video BOOL          Trim/resample video inlineData by videoMetadata via ffmpeg with LRU cache (default false; AGY_PROXY_TRIM_VIDEO)
+  --trim-video-min-bytes INT Minimum raw video bytes to trim (default %d; AGY_PROXY_TRIM_VIDEO_MIN_BYTES)
+  --ffmpeg PATH              ffmpeg executable path for --trim-video (default ffmpeg; AGY_PROXY_FFMPEG)
   --tier-pro IDS             Comma-separated model IDs prepended to tieredModelIds.pro (default empty; AGY_PROXY_TIER_PRO)
   --tier-flash IDS           Comma-separated model IDs prepended to tieredModelIds.flash (default empty; AGY_PROXY_TIER_FLASH)
   --tier-flash-lite IDS      Comma-separated model IDs prepended to tieredModelIds.flashLite (default empty; AGY_PROXY_TIER_FLASH_LITE)
@@ -114,7 +119,8 @@ Common Proxy Flags (also configurable via AGY_PROXY_* env vars):
   --sse-idle-timeout DUR     Max idle gap between SSE chunks, e.g. 120s (default 0, disabled; AGY_PROXY_SSE_IDLE_TIMEOUT)
   --log-requests BOOL        Log per-request compression stats to stderr (default false; AGY_PROXY_LOG_REQUESTS)
 `, proxy.Version, proxy.DefaultServeAddr, proxy.DefaultServeAddr, proxy.DefaultCloudCodeUpstream,
-		proxy.DefaultGzipMinBytes, proxy.DefaultOffloadKeepTurns, proxy.DefaultOffloadMinBytes)
+		proxy.DefaultGzipMinBytes, proxy.DefaultOffloadKeepTurns, proxy.DefaultOffloadMinBytes,
+		proxy.DefaultOffloadTurnBudget, proxy.DefaultVideoTrimMinBytes)
 }
 
 func defaultDaemonAddr() string {
@@ -144,6 +150,9 @@ type proxyFlags struct {
 	offloadKeepTurns      int
 	offloadMinBytes       int
 	offloadTurnBudget     int
+	trimVideo             bool
+	videoTrimMinBytes     int
+	ffmpegBin             string
 	tierPro               string
 	tierFlash             string
 	tierFlashLite         string
@@ -167,6 +176,9 @@ func registerProxyFlags(fs *flag.FlagSet) *proxyFlags {
 	fs.IntVar(&pf.offloadKeepTurns, "offload-keep-turns", envInt("AGY_PROXY_OFFLOAD_KEEP_TURNS", def.OffloadKeepTurns), "active user turns to keep inline media")
 	fs.IntVar(&pf.offloadMinBytes, "offload-min-bytes", envInt("AGY_PROXY_OFFLOAD_MIN_BYTES", def.OffloadMinBytes), "minimum base64 bytes to offload")
 	fs.IntVar(&pf.offloadTurnBudget, "offload-turn-budget", envInt("AGY_PROXY_OFFLOAD_TURN_BUDGET", def.OffloadTurnBudget), "max base64 media bytes within active turns")
+	fs.BoolVar(&pf.trimVideo, "trim-video", envBool("AGY_PROXY_TRIM_VIDEO", def.TrimVideo), "trim/resample video inlineData by videoMetadata via ffmpeg")
+	fs.IntVar(&pf.videoTrimMinBytes, "trim-video-min-bytes", envInt("AGY_PROXY_TRIM_VIDEO_MIN_BYTES", def.VideoTrimMinBytes), "minimum raw video bytes to trim")
+	fs.StringVar(&pf.ffmpegBin, "ffmpeg", envString("AGY_PROXY_FFMPEG", def.FFmpegBin), "ffmpeg executable path for --trim-video")
 	fs.StringVar(&pf.tierPro, "tier-pro", envString("AGY_PROXY_TIER_PRO", ""), "comma-separated model IDs prepended to tieredModelIds.pro")
 	fs.StringVar(&pf.tierFlash, "tier-flash", envString("AGY_PROXY_TIER_FLASH", ""), "comma-separated model IDs prepended to tieredModelIds.flash")
 	fs.StringVar(&pf.tierFlashLite, "tier-flash-lite", envString("AGY_PROXY_TIER_FLASH_LITE", ""), "comma-separated model IDs prepended to tieredModelIds.flashLite")
@@ -202,6 +214,9 @@ func (pf *proxyFlags) toConfig(listenAddr string) (proxy.Config, error) {
 	cfg.OffloadKeepTurns = pf.offloadKeepTurns
 	cfg.OffloadMinBytes = pf.offloadMinBytes
 	cfg.OffloadTurnBudget = pf.offloadTurnBudget
+	cfg.TrimVideo = pf.trimVideo
+	cfg.VideoTrimMinBytes = pf.videoTrimMinBytes
+	cfg.FFmpegBin = pf.ffmpegBin
 	cfg.TierOverrides = proxy.TierOverrides{
 		Pro:       proxy.ParseTierModelList(pf.tierPro),
 		Flash:     proxy.ParseTierModelList(pf.tierFlash),
@@ -263,8 +278,15 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 	st := srv.Stats()
 	upProxyDesc := cmp.Or(st.UpstreamProxy, "direct")
 	tierDesc := cmp.Or(st.TierOverrides.Summary(), "none")
-	logger.Printf("listening on %s -> %s (upstream_proxy=%s, gzip_level=%d, min_bytes=%d, block_telemetry=%v, offload_media=%v, tier_overrides=%s, response_header_timeout=%s, sse_idle_timeout=%s)",
-		srv.URL(), cfg.UpstreamURL.Redacted(), upProxyDesc, cfg.GzipLevel, cfg.GzipMinBytes, cfg.BlockTelemetry, cfg.OffloadMedia, tierDesc, cfg.ResponseHeaderTimeout, cfg.SSEIdleTimeout)
+	logger.Printf("listening on %s -> %s (upstream_proxy=%s, gzip_level=%d, min_bytes=%d, block_telemetry=%v, offload_media=%v, offload_turn_budget=%s, trim_video=%v, tier_overrides=%s, response_header_timeout=%s, sse_idle_timeout=%s)",
+		srv.URL(), cfg.UpstreamURL.Redacted(), upProxyDesc, cfg.GzipLevel, cfg.GzipMinBytes, cfg.BlockTelemetry, cfg.OffloadMedia, formatBytes(uint64(max(cfg.OffloadTurnBudget, 0))), cfg.TrimVideo, tierDesc, cfg.ResponseHeaderTimeout, cfg.SSEIdleTimeout)
+	if cfg.TrimVideo {
+		if resolved, err := exec.LookPath(cfg.FFmpegBin); err != nil {
+			logger.Printf("warning: --trim-video enabled but ffmpeg executable %q not found in PATH (%v); video trimming will fall back to passthrough", cfg.FFmpegBin, err)
+		} else {
+			logger.Printf("video trimmer ready: ffmpeg=%s min_bytes=%s", resolved, formatBytes(uint64(max(cfg.VideoTrimMinBytes, 0))))
+		}
+	}
 	fmt.Fprintf(stdout, "%s\n", srv.URL())
 
 	sigCh := make(chan os.Signal, 2)
@@ -274,10 +296,11 @@ func cmdServe(args []string, stdout, stderr io.Writer) int {
 
 	st = srv.Stats()
 	srv.Close()
-	logger.Printf("shutdown: requests=%d compressed=%d raw=%s sent=%s saved_gzip=%s saved_offload=%s tier_rewrites=%d telemetry_blocked=%d response_header_timeouts=%d sse_idle_timeouts=%d",
+	logger.Printf("shutdown: requests=%d compressed=%d raw=%s sent=%s saved_gzip=%s saved_offload=%s dedup_items=%d saved_video_trim=%s trim_items=%d tier_rewrites=%d telemetry_blocked=%d response_header_timeouts=%d sse_idle_timeouts=%d",
 		st.RequestsTotal, st.RequestsCompressed,
 		formatBytes(st.RawUploadBytes), formatBytes(st.SentUploadBytes),
-		formatBytes(st.SavedGzipBytes), formatBytes(st.SavedOffloadBytes),
+		formatBytes(st.SavedGzipBytes), formatBytes(st.SavedOffloadBytes), st.MediaDedupItems,
+		formatBytes(st.SavedVideoTrimBytes), st.VideoTrimItems,
 		st.TierRewriteRequests, st.TelemetryBlockedCount,
 		st.ResponseHeaderTimeouts, st.SSEIdleTimeouts)
 	return 0
@@ -463,6 +486,12 @@ func probeDaemonCompatible(addr string, want proxy.Config) (string, proxy.Snapsh
 		return "", snap, false
 	}
 	if _, ok := os.LookupEnv("AGY_PROXY_OFFLOAD_KEEP_TURNS"); ok && snap.OffloadKeepTurns != want.OffloadKeepTurns {
+		return "", snap, false
+	}
+	if _, ok := os.LookupEnv("AGY_PROXY_OFFLOAD_TURN_BUDGET"); ok && snap.OffloadTurnBudget != want.OffloadTurnBudget {
+		return "", snap, false
+	}
+	if _, ok := os.LookupEnv("AGY_PROXY_TRIM_VIDEO"); ok && snap.TrimVideo != want.TrimVideo {
 		return "", snap, false
 	}
 	_, hasTierPro := os.LookupEnv("AGY_PROXY_TIER_PRO")
@@ -668,15 +697,19 @@ func cmdStatus(args []string, stdout, stderr io.Writer) int {
 	if st.UpstreamProxy != "" {
 		fmt.Fprintf(stdout, "  Upstream Proxy:     %s\n", st.UpstreamProxy)
 	}
-	fmt.Fprintf(stdout, "  Features:           gzip(level=%d, min=%dB) block_telemetry=%v offload_media=%v\n",
-		st.GzipLevel, st.GzipMinBytes, st.BlockTelemetry, st.OffloadMedia)
+	fmt.Fprintf(stdout, "  Features:           gzip(level=%d, min=%dB) block_telemetry=%v offload_media=%v(budget=%s) trim_video=%v\n",
+		st.GzipLevel, st.GzipMinBytes, st.BlockTelemetry, st.OffloadMedia, formatBytes(uint64(max(st.OffloadTurnBudget, 0))), st.TrimVideo)
 	fmt.Fprintf(stdout, "  Requests:           %d total (%d gzip-compressed)\n", st.RequestsTotal, st.RequestsCompressed)
 	fmt.Fprintf(stdout, "  Upload Traffic:     %s raw -> %s sent (saved %s, ratio %.1f%%)\n",
 		formatBytes(st.RawUploadBytes), formatBytes(st.SentUploadBytes),
 		formatBytes(st.SavedGzipBytes), st.CompressionRatio*100)
 	if st.OffloadMedia || st.SavedOffloadBytes > 0 {
-		fmt.Fprintf(stdout, "  Media Offloaded:    %d items across %d requests (saved %s before gzip)\n",
-			st.MediaOffloadItems, st.MediaOffloadRequests, formatBytes(st.SavedOffloadBytes))
+		fmt.Fprintf(stdout, "  Media Offloaded:    %d items (%d dedup) across %d requests (saved %s before gzip)\n",
+			st.MediaOffloadItems, st.MediaDedupItems, st.MediaOffloadRequests, formatBytes(st.SavedOffloadBytes))
+	}
+	if st.TrimVideo || st.SavedVideoTrimBytes > 0 || st.VideoTrimItems > 0 {
+		fmt.Fprintf(stdout, "  Video Trimmed:      %d items (%d cache hits) across %d requests (saved %s before gzip)\n",
+			st.VideoTrimItems, st.VideoTrimCacheHits, st.VideoTrimRequests, formatBytes(st.SavedVideoTrimBytes))
 	}
 	if st.TierOverrides.Enabled() || st.TierRewriteRequests > 0 {
 		fmt.Fprintf(stdout, "  Tier Overrides:     %s (%d fetchAvailableModels responses rewritten)\n",

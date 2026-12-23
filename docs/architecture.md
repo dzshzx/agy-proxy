@@ -24,17 +24,18 @@ Back to [README](../README.md) · See also [Configuration & CLI Reference](confi
 - **Telemetry ([antigravity-cli#2476](https://github.com/google-antigravity/antigravity-cli/issues/2476), [#2425](https://github.com/google-antigravity/antigravity-cli/issues/2425))**: Setting `Enable Telemetry = Off` in `/config` redacts prompt text while still uploading per-step Clearcut events (16–18 KiB on a minimal turn, 50+ MiB over a long session) to `play.googleapis.com/log`; `--disable-telemetry` is only accepted by `agy acp` (verified through `1.5.32`).
 - **When to use `agy-proxy` on `agy 1.5.32+`**: Direct `agy` handles basic outbound gzip on `1.5.32+`. Use `agy-proxy` when you also want interactive Clearcut telemetry blocking, deterministic per-turn historical media offloading (`--offload-media`), shared HTTP/2 connection pooling across concurrent sessions or `/swarm` subagents, or live traffic accounting (`agy-proxy status`).
 
-## Historical multimodal `inlineData` offloading
+## Historical multimodal `inlineData` offloading & video trimming
 
-Related upstream issues: [antigravity-cli#1298](https://github.com/google-antigravity/antigravity-cli/issues/1298), [#2510](https://github.com/google-antigravity/antigravity-cli/issues/2510).
+Related upstream issues: [antigravity-cli#1298](https://github.com/google-antigravity/antigravity-cli/issues/1298), [#2510](https://github.com/google-antigravity/antigravity-cli/issues/2510), [#2581](https://github.com/google-antigravity/antigravity-cli/issues/2581).
 
-While `agy 1.5.32+` degrades older inline media to text descriptors once a single request exceeds 24 MiB, incompressible video, audio, and image payloads below that cap are still re-uploaded on every stateless tool turn.
+While `agy 1.5.32+` degrades older inline media to text descriptors once a single request exceeds the encoded media cap (`24 MiB` on `1.5.32–1.6.1`; raised to **`64 MiB` encoded / `48 MiB` raw** for personal Google Accounts in `1.6.2+`), incompressible video, audio, and image payloads below that cap are still re-uploaded on every stateless tool turn. In addition, `read_file` with `VideoOptions` inlines the entire untrimmed `.mp4` on every time-slice read without local trimming or deduplication.
 
-When `--offload-media` is enabled on `:generateContent` and `:streamGenerateContent` requests (up to 256 MiB):
+When `--offload-media` and/or `--trim-video` are enabled on `:generateContent` and `:streamGenerateContent` requests (up to 256 MiB), `agy-proxy` runs a single-pass three-phase pipeline:
 
 - Requests without `"inlineData"` / `"inline_data"` skip JSON parsing completely via a fast byte scan.
-- Media inside the latest active user turn(s) (`--offload-keep-turns`, default `1`) stays intact across tool calls, bounded by `--offload-turn-budget` (default 32 MiB; oldest active media evicted first if exceeded).
-- Once a new user turn begins, completed prior turns' `inlineData` payloads >= `--offload-min-bytes` (both direct `part.inlineData` and `functionResponse.parts[].inlineData`) are replaced with a short text note instructing the model to call `read_file` again if raw inspection is needed.
+- **Phase 1 (Prior-turn offload, `--offload-media`)**: Once a new user turn begins, completed prior turns' `inlineData` payloads >= `--offload-min-bytes` (both direct `part.inlineData` and `functionResponse.parts[].inlineData`) are replaced with a short text note before any video transcoding runs.
+- **Phase 2 (Video segment trimming, `--trim-video`)**: Surviving active-turn `video/*` blobs >= `--trim-video-min-bytes` paired with `videoMetadata` (`startOffset`, `endOffset`, `fps`, or frames-only `contentLayers`) are trimmed/resampled via local `ffmpeg` (`-c:v libx264 -preset veryfast -crf 24`, dropping audio when `contentLayers` is frames-only) and cached in a bounded in-memory LRU cache (`64 MiB` / `64` entries). `startOffset`/`endOffset` are stripped from `videoMetadata` once trimmed so the model reads the clip from `0s`. If `ffmpeg` is unavailable, fails, or does not shrink the clip by at least 10% and 16 KiB, original bytes pass through untouched.
+- **Phase 3 (Exact-duplicate dedup & active-turn budget, `--offload-media`)**: Within active turns (`--offload-keep-turns`, default `1`), older identical copies (same MIME type, payload hash, and companion metadata) are deduplicated, and remaining active media is bounded by `--offload-turn-budget` using post-trim sizes (oldest evicted first; newest item in the latest message always preserved).
 - Untouched JSON subtrees remain verbatim `json.RawMessage` slices so rewritten bytes stay deterministic across subsequent turns, keeping `thoughtSignature` verification intact and re-stabilizing server-side prefix KV cache hits on both Gemini and Claude models.
 
 ## Subagent tier model overrides
@@ -64,4 +65,4 @@ The stripped static binary is ~7.3 MiB (~3.1 MiB `.tar.gz`) with zero external d
 
 ## Compliance and privacy
 
-- **Lossless default transport**: With default settings (`--offload-media=false` and empty `--tier-*`), `agy-proxy` applies standard RFC 9110 `Content-Encoding: gzip` without modifying JSON payloads, headers, or credentials.
+- **Lossless default transport**: With default settings (`--offload-media=false`, `--trim-video=false`, and empty `--tier-*`), `agy-proxy` applies standard RFC 9110 `Content-Encoding: gzip` without modifying JSON payloads, headers, or credentials.
