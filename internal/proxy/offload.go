@@ -45,6 +45,8 @@ var (
 	needleInlineSnake   = []byte(`"inline_data"`)
 	needleFuncCallCamel = []byte(`"functionCall"`)
 	needleFuncCallSnake = []byte(`"function_call"`)
+	needleFuncRespCamel = []byte(`"functionResponse"`)
+	needleFuncRespSnake = []byte(`"function_response"`)
 	roleUserLiteral     = []byte(`"user"`)
 	roleModelLiteral    = []byte(`"model"`)
 
@@ -164,7 +166,7 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 	var locations []mediaLocation
 
 	currentTurn := -1
-	prevModelHadFunctionCall := false
+	sawModelTurnResponse := false
 	for ci, cRaw := range rawContents {
 		var cMap map[string]json.RawMessage
 		if err := json.Unmarshal(cRaw, &cMap); err != nil {
@@ -176,22 +178,30 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 		isModelRole := role == "model"
 		hasMedia := hasMediaNeedle(cRaw)
 		hasFuncCall := isModelRole && hasFunctionCallNeedle(cRaw)
-		needPromptCheck := isUserRole && currentTurn >= 0 && !prevModelHadFunctionCall
+		hasFuncResp := isModelRole && hasFunctionResponseNeedle(cRaw)
+		needPromptCheck := isUserRole && currentTurn >= 0 && sawModelTurnResponse
 
 		var parts []map[string]json.RawMessage
-		if hasMedia || hasFuncCall || needPromptCheck {
+		if hasMedia || hasFuncCall || hasFuncResp || needPromptCheck {
 			if err := json.Unmarshal(cMap["parts"], &parts); err != nil && hasMedia {
 				return MediaProcessResult{Body: raw}
 			}
 		}
 
 		if isModelRole {
-			prevModelHadFunctionCall = hasFunctionCallPart(parts)
-		} else if isUserRole {
-			if currentTurn < 0 || (!prevModelHadFunctionCall && hasRealUserPromptPart(parts)) {
-				currentTurn++
+			if (hasFuncCall && hasFunctionCallPart(parts)) ||
+				(hasFuncResp && hasFunctionResponsePart(parts) && !hasNonFunctionResponsePart(parts)) {
+				sawModelTurnResponse = false
+			} else {
+				sawModelTurnResponse = true
 			}
-			prevModelHadFunctionCall = false
+		} else if isUserRole {
+			if currentTurn < 0 {
+				currentTurn = 0
+			} else if sawModelTurnResponse && hasNonFunctionResponsePart(parts) {
+				currentTurn++
+				sawModelTurnResponse = false
+			}
 		} else if currentTurn < 0 {
 			currentTurn = 0
 		}
@@ -749,6 +759,10 @@ func hasFunctionCallNeedle(b []byte) bool {
 	return bytes.Contains(b, needleFuncCallCamel) || bytes.Contains(b, needleFuncCallSnake)
 }
 
+func hasFunctionResponseNeedle(b []byte) bool {
+	return bytes.Contains(b, needleFuncRespCamel) || bytes.Contains(b, needleFuncRespSnake)
+}
+
 func hasFunctionCallPart(parts []map[string]json.RawMessage) bool {
 	for _, p := range parts {
 		if _, _, ok := lookupEitherKey(p, "functionCall", "function_call"); ok {
@@ -758,7 +772,16 @@ func hasFunctionCallPart(parts []map[string]json.RawMessage) bool {
 	return false
 }
 
-func hasRealUserPromptPart(parts []map[string]json.RawMessage) bool {
+func hasFunctionResponsePart(parts []map[string]json.RawMessage) bool {
+	for _, p := range parts {
+		if _, _, ok := lookupEitherKey(p, "functionResponse", "function_response"); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonFunctionResponsePart(parts []map[string]json.RawMessage) bool {
 	for _, p := range parts {
 		if _, _, isFR := lookupEitherKey(p, "functionResponse", "function_response"); !isFR {
 			return true

@@ -276,3 +276,81 @@ func TestOffloadMaxBodyChunkedStitchAndMalformedPassthrough(t *testing.T) {
 		t.Fatal("malformed JSON should fall back to original bytes")
 	}
 }
+
+func TestOffloadPreservesFreshMediaBeforeInjectedSystemMessage(t *testing.T) {
+	oldImg := strings.Repeat("OLD0", 3000)   // 12,000 B
+	freshImg := strings.Repeat("NEW1", 3000) // 12,000 B
+	freshVid := strings.Repeat("VID2", 4000) // 16,000 B
+
+	// Case 1: Consecutive role="user" (Turn 2 user prompt with fresh image followed immediately
+	// by a hook-injected role="user" <SYSTEM_MESSAGE>). Turn 1's oldImg must be offloaded,
+	// while Turn 2's freshImg MUST remain intact for the model to see!
+	consecutiveUserDoc := map[string]any{
+		"contents": []any{
+			map[string]any{"role": "user", "parts": []any{map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": oldImg}}}},
+			map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Turn 1 completed."}}},
+			map[string]any{"role": "user", "parts": []any{
+				map[string]any{"text": "Inspect this new screenshot"},
+				map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": freshImg}},
+			}},
+			map[string]any{"role": "user", "parts": []any{
+				map[string]any{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user."},
+			}},
+		},
+	}
+	raw1, _ := json.Marshal(consecutiveUserDoc)
+	res1 := proxy.OffloadHistoricalMedia(raw1, 1, 4096, 32<<20)
+	if !res1.Rewritten || res1.RemovedItems != 1 {
+		t.Fatalf("case 1 expected only Turn 1 oldImg offloaded, got %+v", res1)
+	}
+	if bytes.Contains(res1.Body, []byte(oldImg)) {
+		t.Fatal("case 1: Turn 1 oldImg should have been offloaded")
+	}
+	if !bytes.Contains(res1.Body, []byte(freshImg)) {
+		t.Fatal("case 1: Turn 2 freshImg was mistakenly evicted by trailing <SYSTEM_MESSAGE>")
+	}
+
+	// Case 2: agy 1.6.x role="model" functionResponse carrying read_file video followed immediately
+	// by a hook-injected role="user" <SYSTEM_MESSAGE>. The unread video MUST NOT be evicted!
+	modelFRPlusSysDoc := map[string]any{
+		"contents": []any{
+			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "read clip.mp4"}}},
+			map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "read_file"}}}},
+			map[string]any{"role": "model", "parts": []any{
+				map[string]any{
+					"functionResponse": map[string]any{
+						"name":     "read_file",
+						"response": map[string]any{"output": "Showing 0-1000 ms."},
+						"parts":    []any{map[string]any{"inlineData": map[string]any{"mimeType": "video/mp4", "data": freshVid}}},
+					},
+				},
+			}},
+			map[string]any{"role": "user", "parts": []any{
+				map[string]any{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user."},
+			}},
+		},
+	}
+	raw2, _ := json.Marshal(modelFRPlusSysDoc)
+	res2 := proxy.OffloadHistoricalMedia(raw2, 1, 4096, 32<<20)
+	if res2.Rewritten || res2.RemovedItems != 0 {
+		t.Fatalf("case 2 expected unread model functionResponse media preserved, got %+v", res2)
+	}
+	if !bytes.Contains(res2.Body, []byte(freshVid)) {
+		t.Fatal("case 2: freshVid in role=model functionResponse was mistakenly evicted")
+	}
+
+	// Case 3: A <SYSTEM_MESSAGE> arriving AFTER a completed model reply starts a new turn
+	// (e.g. subagent notification or scheduled wakeup), so prior turn media IS offloaded.
+	afterReplySysDoc := map[string]any{
+		"contents": []any{
+			map[string]any{"role": "user", "parts": []any{map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": oldImg}}}},
+			map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Finished inspecting functionResponse code."}}},
+			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "<SYSTEM_MESSAGE> subagent completed"}}},
+		},
+	}
+	raw3, _ := json.Marshal(afterReplySysDoc)
+	res3 := proxy.OffloadHistoricalMedia(raw3, 1, 4096, 32<<20)
+	if !res3.Rewritten || res3.RemovedItems != 1 || bytes.Contains(res3.Body, []byte(oldImg)) {
+		t.Fatalf("case 3 expected oldImg offloaded once model replied before next <SYSTEM_MESSAGE>, got %+v", res3)
+	}
+}
