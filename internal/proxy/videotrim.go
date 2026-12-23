@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -24,6 +25,7 @@ const (
 	defaultVideoTrimCacheCap  = 64        // max cached entries
 	defaultVideoTrimTimeout   = 30 * time.Second
 	defaultVideoTrimMaxJobs   = 2
+	maxFFmpegStderrBytes      = 4096
 	minVideoTrimSavingBytes   = 16 << 10 // require at least 16 KiB saved
 	minVideoTrimSavingPercent = 10       // and at least 10% smaller than original
 )
@@ -35,13 +37,52 @@ type VideoMetadataSpec struct {
 	End        time.Duration
 	FPS        float64
 	StripAudio bool
+	NoFrames   bool
 }
 
 func (s VideoMetadataSpec) Eligible() bool {
+	if s.NoFrames {
+		return false
+	}
+	if s.HasEnd && s.End <= 0 {
+		return false
+	}
 	if s.HasStart && s.HasEnd && s.End <= s.Start {
 		return false
 	}
-	return s.HasStart || s.HasEnd || s.FPS > 0 || s.StripAudio
+	return (s.HasStart && s.Start > 0) || (s.HasEnd && s.End > 0) || s.FPS > 0 || s.StripAudio
+}
+
+func meetsVideoTrimSavings(origB64Len, trimmedRawLen int) bool {
+	if origB64Len <= 0 || trimmedRawLen <= 0 {
+		return false
+	}
+	encLen := base64.StdEncoding.EncodedLen(trimmedRawLen)
+	if encLen >= origB64Len {
+		return false
+	}
+	saved := origB64Len - encLen
+	return saved >= minVideoTrimSavingBytes && int64(saved)*100 >= int64(origB64Len)*minVideoTrimSavingPercent
+}
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if rem := b.max - b.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
 }
 
 type trimCacheKey struct {
@@ -65,6 +106,8 @@ type trimInflight struct {
 	done       chan struct{}
 	trimmedB64 string
 	skipped    bool
+	canceled   bool
+	cached     bool
 }
 
 // VideoTrimmer trims/resamples video inlineData payloads using ffmpeg according to
@@ -143,65 +186,75 @@ func (vt *VideoTrimmer) trimBase64Bytes(ctx context.Context, b64Data []byte, spe
 		stripAudio: spec.StripAudio,
 	}
 
-	vt.mu.Lock()
-	if el, found := vt.cacheMap[key]; found {
-		vt.cacheList.MoveToFront(el)
-		ent := el.Value.(*trimCacheEntry)
-		vt.mu.Unlock()
-		if ent.skipped {
-			return "", true, false
-		}
-		return ent.trimmedB64, true, true
-	}
-	if call, waiting := vt.inflight[key]; waiting {
-		vt.mu.Unlock()
-		select {
-		case <-call.done:
-			if call.skipped {
+	for {
+		vt.mu.Lock()
+		if el, found := vt.cacheMap[key]; found {
+			vt.cacheList.MoveToFront(el)
+			ent := el.Value.(*trimCacheEntry)
+			vt.mu.Unlock()
+			if ent.skipped {
 				return "", true, false
 			}
-			return call.trimmedB64, true, true
-		case <-ctx.Done():
+			return ent.trimmedB64, true, true
+		}
+		if call, waiting := vt.inflight[key]; waiting {
+			vt.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.canceled {
+					if ctx.Err() != nil {
+						return "", false, false
+					}
+					continue
+				}
+				if !call.skipped {
+					return call.trimmedB64, true, true
+				}
+				return "", call.cached, false
+			case <-ctx.Done():
+				return "", false, false
+			}
+		}
+		call := &trimInflight{done: make(chan struct{})}
+		vt.inflight[key] = call
+		vt.mu.Unlock()
+
+		var resultB64 string
+		skipped := true
+		cacheable := false
+		defer func() {
+			canceled := ctx.Err() != nil
+			cached := !canceled && cacheable
+
+			vt.mu.Lock()
+			delete(vt.inflight, key)
+			if cached {
+				vt.putCacheLocked(key, resultB64, skipped)
+			}
+			vt.mu.Unlock()
+
+			call.trimmedB64 = resultB64
+			call.skipped = skipped
+			call.canceled = canceled
+			call.cached = cached
+			close(call.done)
+		}()
+
+		trimmedRaw, cacheableSkip, err := vt.runTrimFromBase64(ctx, b64Data, spec)
+		if err != nil || len(trimmedRaw) == 0 {
+			cacheable = cacheableSkip
 			return "", false, false
 		}
-	}
-	call := &trimInflight{done: make(chan struct{})}
-	vt.inflight[key] = call
-	vt.mu.Unlock()
-
-	var resultB64 string
-	skipped := true
-	defer func() {
-		call.trimmedB64 = resultB64
-		call.skipped = skipped
-		close(call.done)
-
-		vt.mu.Lock()
-		delete(vt.inflight, key)
-		// Only cache completed outcomes (not caller cancellations) so transient aborts don't poison the cache.
-		if ctx.Err() == nil {
-			vt.putCacheLocked(key, resultB64, skipped)
+		if !meetsVideoTrimSavings(len(b64Data), len(trimmedRaw)) {
+			cacheable = true
+			return "", false, false
 		}
-		vt.mu.Unlock()
-	}()
 
-	trimmedRaw, err := vt.runTrimFromBase64(ctx, b64Data, spec)
-	if err != nil || len(trimmedRaw) == 0 {
-		return "", false, false
+		resultB64 = base64.StdEncoding.EncodeToString(trimmedRaw)
+		skipped = false
+		cacheable = true
+		return resultB64, false, true
 	}
-
-	candidateB64 := base64.StdEncoding.EncodeToString(trimmedRaw)
-	if len(candidateB64) >= len(b64Data) {
-		return "", false, false
-	}
-	saved := len(b64Data) - len(candidateB64)
-	if saved < minVideoTrimSavingBytes || saved*100 < len(b64Data)*minVideoTrimSavingPercent {
-		return "", false, false
-	}
-
-	resultB64 = candidateB64
-	skipped = false
-	return resultB64, false, true
 }
 
 func (vt *VideoTrimmer) putCacheLocked(key trimCacheKey, trimmedB64 string, skipped bool) {
@@ -235,20 +288,27 @@ func (vt *VideoTrimmer) putCacheLocked(key trimCacheKey, trimmedB64 string, skip
 	}
 }
 
-func (vt *VideoTrimmer) runTrimFromBase64(ctx context.Context, b64Data []byte, spec VideoMetadataSpec) ([]byte, error) {
+func (vt *VideoTrimmer) runTrimFromBase64(ctx context.Context, b64Data []byte, spec VideoMetadataSpec) (trimmedRaw []byte, cacheableSkip bool, err error) {
 	if vt.testHook != nil {
 		rawVideo := make([]byte, base64.StdEncoding.DecodedLen(len(b64Data)))
 		n, err := base64.StdEncoding.Decode(rawVideo, b64Data)
 		if err != nil || n == 0 {
-			return nil, fmt.Errorf("invalid base64 video payload: %w", err)
+			return nil, true, fmt.Errorf("invalid base64 video payload: %w", err)
 		}
-		return vt.testHook(ctx, rawVideo[:n], spec)
+		out, err := vt.testHook(ctx, rawVideo[:n], spec)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(out) == 0 {
+			return nil, true, nil
+		}
+		return out, false, nil
 	}
 	select {
 	case vt.sem <- struct{}{}:
 		defer func() { <-vt.sem }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, false, ctx.Err()
 	}
 
 	trimCtx, cancel := context.WithTimeout(ctx, vt.timeout)
@@ -256,7 +316,7 @@ func (vt *VideoTrimmer) runTrimFromBase64(ctx context.Context, b64Data []byte, s
 
 	inFile, err := os.CreateTemp("", "agy-proxy-in-*.mp4")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	inPath := inFile.Name()
 	defer func() { _ = os.Remove(inPath) }()
@@ -267,17 +327,18 @@ func (vt *VideoTrimmer) runTrimFromBase64(ctx context.Context, b64Data []byte, s
 	if err != nil || n == 0 {
 		_ = inFile.Close()
 		if err != nil {
-			return nil, err
+			var corrupt base64.CorruptInputError
+			return nil, errors.As(err, &corrupt), err
 		}
-		return nil, fmt.Errorf("empty decoded video payload")
+		return nil, true, fmt.Errorf("empty decoded video payload")
 	}
 	if err := inFile.Close(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	outFile, err := os.CreateTemp("", "agy-proxy-out-*.mp4")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	outPath := outFile.Name()
 	_ = outFile.Close()
@@ -285,20 +346,36 @@ func (vt *VideoTrimmer) runTrimFromBase64(ctx context.Context, b64Data []byte, s
 
 	args := buildFFmpegTrimArgs(inPath, outPath, spec)
 	cmd := exec.CommandContext(trimCtx, vt.resolveFFmpeg(), args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &limitedBuffer{max: maxFFmpegStderrBytes}
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg trim failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		if trimCtx.Err() != nil || ctx.Err() != nil {
+			return nil, false, fmt.Errorf("ffmpeg trim aborted: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		}
+		var exitErr *exec.ExitError
+		return nil, errors.As(err, &exitErr), fmt.Errorf("ffmpeg trim failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
+
+	// Check output size before reading into memory so non-shrinking or empty clips
+	// never allocate heap buffers for raw bytes and base64 encoding.
+	fi, err := os.Stat(outPath)
+	if err != nil {
+		return nil, false, err
+	}
+	outSize := fi.Size()
+	if outSize < 2048 || outSize >= int64(len(b64Data)) || !meetsVideoTrimSavings(len(b64Data), int(outSize)) {
+		return nil, true, nil
+	}
+
 	trimmed, err := os.ReadFile(outPath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Reject empty/0-frame MP4 containers (e.g. out-of-range startOffset past EOF).
 	if len(trimmed) < 2048 || !bytes.Contains(trimmed, []byte("ftyp")) || !bytes.Contains(trimmed, []byte("mdat")) {
-		return nil, fmt.Errorf("ffmpeg produced incomplete mp4 (%d bytes)", len(trimmed))
+		return nil, true, fmt.Errorf("ffmpeg produced incomplete mp4 (%d bytes)", len(trimmed))
 	}
-	return trimmed, nil
+	return trimmed, false, nil
 }
 
 func buildFFmpegTrimArgs(inPath, outPath string, spec VideoMetadataSpec) []string {
@@ -385,7 +462,7 @@ func ParseVideoMetadata(partMap map[string]json.RawMessage) (metaKey string, met
 		}
 	}
 	if _, clRaw, hasCL := lookupEitherKey(m, "contentLayers", "content_layers"); hasCL {
-		spec.StripAudio = isFramesOnlyContentLayers(clRaw)
+		spec.StripAudio, spec.NoFrames = parseContentLayers(clRaw)
 	}
 	return k, m, spec, true
 }
@@ -406,32 +483,44 @@ func parseProtoDurationJSON(raw json.RawMessage) (time.Duration, bool) {
 	return d, true
 }
 
-// isFramesOnlyContentLayers returns true only when contentLayers explicitly requests
-// video frames without audio/transcript (protobuf enum 1 or "FRAMES" / "VIDEO_CONTENT_LAYER_FRAMES").
-func isFramesOnlyContentLayers(raw json.RawMessage) bool {
+// parseContentLayers inspects Gemini videoMetadata.contentLayers and reports:
+//   - stripAudio: all entries explicitly request frames only (1 / FRAMES)
+//   - noFrames: all entries explicitly request non-frame layers (2 / AUDIO, 3 / TRANSCRIPT)
+func parseContentLayers(raw json.RawMessage) (stripAudio, noFrames bool) {
 	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil || len(items) == 0 {
-		return false
+		return false, false
 	}
+	sawFrames := false
+	sawNonFrames := false
 	for _, it := range items {
 		var n int
 		if err := json.Unmarshal(it, &n); err == nil {
-			if n != 1 {
-				return false
+			switch n {
+			case 1:
+				sawFrames = true
+			case 2, 3:
+				sawNonFrames = true
+			default:
+				return false, false
 			}
 			continue
 		}
 		var s string
 		if err := json.Unmarshal(it, &s); err == nil {
-			u := strings.ToUpper(strings.TrimSpace(s))
-			if u != "FRAMES" && u != "VIDEO_CONTENT_LAYER_FRAMES" {
-				return false
+			switch strings.ToUpper(strings.TrimSpace(s)) {
+			case "FRAMES", "VIDEO_CONTENT_LAYER_FRAMES":
+				sawFrames = true
+			case "AUDIO", "VIDEO_CONTENT_LAYER_AUDIO", "TRANSCRIPT", "VIDEO_CONTENT_LAYER_TRANSCRIPT":
+				sawNonFrames = true
+			default:
+				return false, false
 			}
 			continue
 		}
-		return false
+		return false, false
 	}
-	return true
+	return sawFrames && !sawNonFrames, !sawFrames && sawNonFrames
 }
 
 func isVideoOffsetKey(k string) bool {

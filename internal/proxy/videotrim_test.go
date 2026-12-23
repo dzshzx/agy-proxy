@@ -391,4 +391,200 @@ func TestVideoTrimmerFallbacksAndSkipCache(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("invalid range should not invoke hook, got %d calls", calls.Load())
 	}
+
+	// 4. Transient error is NOT cached as skip, so a subsequent attempt retries and succeeds.
+	var flakyCalls atomic.Int32
+	flaky := proxy.NewVideoTrimmerForTest(func(_ context.Context, _ []byte, _ proxy.VideoMetadataSpec) ([]byte, error) {
+		if flakyCalls.Add(1) == 1 {
+			return nil, errors.New("transient temp I/O error")
+		}
+		return bytes.Repeat([]byte("OK!"), 5000), nil
+	})
+	if _, hit, ok := flaky.TrimBase64(context.Background(), origB64, spec); ok || hit {
+		t.Fatalf("expected transient error to fail without cache hit (hit=%v ok=%v)", hit, ok)
+	}
+	if out, hit, ok := flaky.TrimBase64(context.Background(), origB64, spec); !ok || hit || out == "" {
+		t.Fatalf("expected second attempt after transient error to retry and succeed (hit=%v ok=%v)", hit, ok)
+	}
+	if flakyCalls.Load() != 2 {
+		t.Fatalf("expected 2 hook calls (no skip caching of transient error), got %d", flakyCalls.Load())
+	}
+}
+
+func TestVideoTrimmerSingleflightLeaderCancelRetriesFollower(t *testing.T) {
+	origRaw := bytes.Repeat([]byte("SINGLEFLIGHT-MP4"), 20000) // 320,000 B raw
+	origB64 := base64.StdEncoding.EncodeToString(origRaw)
+	spec := proxy.VideoMetadataSpec{HasStart: true, Start: 1_000_000_000, HasEnd: true, End: 2_000_000_000, FPS: 4}
+
+	leaderStarted := make(chan struct{})
+	var calls atomic.Int32
+	vt := proxy.NewVideoTrimmerForTest(func(ctx context.Context, _ []byte, _ proxy.VideoMetadataSpec) ([]byte, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(leaderStarted)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return bytes.Repeat([]byte("TRIMMED-OK"), 1500), nil
+	})
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		if _, hit, ok := vt.TrimBase64(leaderCtx, origB64, spec); ok || hit {
+			t.Errorf("canceled leader should return ok=false hit=false, got hit=%v ok=%v", hit, ok)
+		}
+	}()
+
+	<-leaderStarted
+
+	type followerRes struct {
+		out string
+		hit bool
+		ok  bool
+	}
+	followerCh := make(chan followerRes, 1)
+	go func() {
+		out, hit, ok := vt.TrimBase64(context.Background(), origB64, spec)
+		followerCh <- followerRes{out: out, hit: hit, ok: ok}
+	}()
+
+	// Cancel leader once follower has had a moment to attach to inflight; even if follower
+	// races ahead or behind, follower MUST succeed with its own live context!
+	cancelLeader()
+	<-leaderDone
+	fres := <-followerCh
+	if !fres.ok || fres.out == "" {
+		t.Fatalf("live follower failed after leader cancellation: %+v", fres)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected follower to retry after leader cancellation (2 calls), got %d", calls.Load())
+	}
+}
+
+func TestParseVideoMetadataZeroOffsetsAndNonFrameContentLayers(t *testing.T) {
+	cases := []struct {
+		name           string
+		meta           map[string]any
+		wantEligible   bool
+		wantStripAudio bool
+		wantNoFrames   bool
+	}{
+		{
+			name:         "startOffset 0s alone is ineligible",
+			meta:         map[string]any{"startOffset": "0s"},
+			wantEligible: false,
+		},
+		{
+			name:         "endOffset 0s alone is ineligible",
+			meta:         map[string]any{"endOffset": "0s"},
+			wantEligible: false,
+		},
+		{
+			name:         "startOffset 0s with fps is eligible",
+			meta:         map[string]any{"startOffset": "0s", "fps": 1},
+			wantEligible: true,
+		},
+		{
+			name:         "audio-only contentLayers [2] with endOffset 60s skips video re-encode",
+			meta:         map[string]any{"endOffset": "60s", "contentLayers": []any{2}},
+			wantEligible: false,
+			wantNoFrames: true,
+		},
+		{
+			name:         "transcript-only contentLayers [3] with endOffset 60s skips video re-encode",
+			meta:         map[string]any{"endOffset": "60s", "contentLayers": []any{3}},
+			wantEligible: false,
+			wantNoFrames: true,
+		},
+		{
+			name:         "audio+transcript contentLayers skips video re-encode",
+			meta:         map[string]any{"endOffset": "60s", "contentLayers": []any{"AUDIO", "TRANSCRIPT"}},
+			wantEligible: false,
+			wantNoFrames: true,
+		},
+		{
+			name:           "frames-only contentLayers [1] strips audio and is eligible",
+			meta:           map[string]any{"contentLayers": []any{1}},
+			wantEligible:   true,
+			wantStripAudio: true,
+		},
+		{
+			name:         "frames+transcript contentLayers [1,3] with endOffset 60s is eligible and keeps audio",
+			meta:         map[string]any{"endOffset": "60s", "contentLayers": []any{1, 3}},
+			wantEligible: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			metaRaw, _ := json.Marshal(tc.meta)
+			_, _, spec, ok := proxy.ParseVideoMetadata(map[string]json.RawMessage{"videoMetadata": metaRaw})
+			if !ok {
+				t.Fatal("expected ParseVideoMetadata ok=true")
+			}
+			if spec.Eligible() != tc.wantEligible || spec.StripAudio != tc.wantStripAudio || spec.NoFrames != tc.wantNoFrames {
+				t.Fatalf("spec=%+v eligible=%v, want eligible=%v stripAudio=%v noFrames=%v",
+					spec, spec.Eligible(), tc.wantEligible, tc.wantStripAudio, tc.wantNoFrames)
+			}
+		})
+	}
+}
+
+func TestPostTrimDedupFormatEquivalentOffsetsAndSingleContentDedup(t *testing.T) {
+	// 1. Two trimmed slices with format-equivalent offsets ("1s" vs "1.000s") deduplicate cleanly in Phase 3.
+	origRaw := bytes.Repeat([]byte("CLIP-DATA-012345"), 20000) // 320,000 B
+	origB64 := base64.StdEncoding.EncodeToString(origRaw)
+	trimmer := proxy.NewVideoTrimmerForTest(func(_ context.Context, _ []byte, _ proxy.VideoMetadataSpec) ([]byte, error) {
+		return bytes.Repeat([]byte("SAME-TRIM"), 1500), nil
+	})
+	docTrim := map[string]any{
+		"contents": []any{
+			map[string]any{
+				"role": "user",
+				"parts": []any{
+					map[string]any{
+						"inlineData":    map[string]any{"mimeType": "video/mp4", "data": origB64},
+						"videoMetadata": map[string]any{"startOffset": "1s", "endOffset": "2s", "fps": 4},
+					},
+					map[string]any{
+						"inlineData":    map[string]any{"mimeType": "video/mp4", "data": origB64},
+						"videoMetadata": map[string]any{"startOffset": "1.000s", "endOffset": "2.000s", "fps": 4},
+					},
+				},
+			},
+		},
+	}
+	rawTrim, _ := json.Marshal(docTrim)
+	resTrim := proxy.ProcessMediaPayload(context.Background(), rawTrim, proxy.MediaProcessOptions{
+		OffloadMedia:      true,
+		OffloadKeepTurns:  1,
+		OffloadMinBytes:   4096,
+		OffloadTurnBudget: 32 << 20,
+		TrimVideo:         true,
+		VideoTrimMinBytes: 64 * 1024,
+	}, trimmer)
+	if !resTrim.Rewritten || resTrim.DedupItems != 1 || resTrim.TrimmedItems != 1 || resTrim.TrimCacheHits != 1 {
+		t.Fatalf("expected format-equivalent trimmed slices to dedup (1 trimmed, 1 dedup, 1 cache hit), got %+v", resTrim)
+	}
+
+	// 2. Single-content request deduplicates identical images even when TrimVideo is disabled.
+	sameImg := strings.Repeat("PNGX", 4000) // 16,000 B
+	singleContentDoc := map[string]any{
+		"contents": []any{
+			map[string]any{
+				"role": "user",
+				"parts": []any{
+					map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": sameImg}},
+					map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": sameImg}},
+				},
+			},
+		},
+	}
+	rawSingle, _ := json.Marshal(singleContentDoc)
+	resSingle := proxy.OffloadHistoricalMedia(rawSingle, 1, 4096, 32<<20)
+	if !resSingle.Rewritten || resSingle.DedupItems != 1 || bytes.Count(resSingle.Body, []byte(sameImg)) != 1 {
+		t.Fatalf("expected single-content duplicate images deduplicated, got %+v", resSingle)
+	}
 }

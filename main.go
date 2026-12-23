@@ -477,10 +477,10 @@ func probeDaemonCompatible(addr string, want proxy.Config) (string, proxy.Snapsh
 	if _, ok := os.LookupEnv("AGY_PROXY_OFFLOAD_MEDIA"); ok && snap.OffloadMedia != want.OffloadMedia {
 		return "", snap, false
 	}
-	if _, ok := os.LookupEnv("AGY_PROXY_OFFLOAD_KEEP_TURNS"); ok && snap.OffloadKeepTurns != want.OffloadKeepTurns {
+	if _, ok := os.LookupEnv("AGY_PROXY_OFFLOAD_KEEP_TURNS"); ok && snap.OffloadKeepTurns != max(want.OffloadKeepTurns, 0) {
 		return "", snap, false
 	}
-	if _, ok := os.LookupEnv("AGY_PROXY_OFFLOAD_TURN_BUDGET"); ok && snap.OffloadTurnBudget != want.OffloadTurnBudget {
+	if _, ok := os.LookupEnv("AGY_PROXY_OFFLOAD_TURN_BUDGET"); ok && snap.OffloadTurnBudget != max(want.OffloadTurnBudget, 0) {
 		return "", snap, false
 	}
 	if _, ok := os.LookupEnv("AGY_PROXY_TRIM_VIDEO"); ok && snap.TrimVideo != want.TrimVideo {

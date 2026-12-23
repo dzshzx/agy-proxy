@@ -125,8 +125,9 @@ func OffloadHistoricalMedia(raw []byte, keepTurns, minBytes, turnBudget int) Off
 // ProcessMediaPayload performs single-pass media governance on :generateContent and
 // :streamGenerateContent payloads:
 //  1. Evict completed prior-turn inlineData (when OffloadMedia is enabled) before any transcoding.
-//  2. Trim/resample surviving active-turn video/* blobs using ffmpeg (when TrimVideo is enabled),
-//     updating effective sizes before budget enforcement.
+//  2. Trim/resample surviving video/* blobs using ffmpeg (when TrimVideo is enabled),
+//     updating effective sizes before budget enforcement (active turns only when OffloadMedia
+//     evicted prior turns in Phase 1, or all matching video/* blobs when TrimVideo runs alone).
 //  3. Deduplicate exact duplicate active-turn inlineData and enforce OffloadTurnBudget using
 //     post-trim sizes (when OffloadMedia is enabled).
 func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptions, trimmer *VideoTrimmer) MediaProcessResult {

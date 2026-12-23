@@ -573,4 +573,20 @@ func TestDaemonTrimVideoAndTurnBudgetReuse(t *testing.T) {
 	if daemon.Stats().RequestsTotal != prevReqs {
 		t.Fatal("expected mismatched AGY_PROXY_OFFLOAD_TURN_BUDGET to bypass daemon")
 	}
+
+	// Negative AGY_PROXY_OFFLOAD_TURN_BUDGET clamps to 0 and reuses a daemon with OffloadTurnBudget=0.
+	zeroBudgetDaemon, _ := startTestDaemonWithFakeAgy(t, upstream.URL, func(cfg *proxy.Config) {
+		cfg.OffloadMedia = true
+		cfg.OffloadTurnBudget = 0
+		cfg.TrimVideo = true
+	})
+	t.Setenv("AGY_PROXY_OFFLOAD_TURN_BUDGET", "-1")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("clamped negative turn_budget env exec failed (%d): %s", code, errBuf.String())
+	}
+	if zeroBudgetDaemon.Stats().RequestsTotal == 0 {
+		t.Fatal("expected negative AGY_PROXY_OFFLOAD_TURN_BUDGET to clamp to 0 and reuse zero-budget daemon")
+	}
 }

@@ -11,7 +11,7 @@ Local streaming gzip, HTTP/2 pool, and zero-CA telemetry proxy for `agy` CLI.
 - **Media offload & dedup**: `--offload-media` swaps prior `inlineData` for `read_file` hints, deduplicates repeated active-turn media, and caps active-turn media bytes (`--offload-turn-budget`).
 - **Video segment trimming**: `--trim-video` uses optional local `ffmpeg` (with an in-memory LRU cache) to trim/resample `video/*` `inlineData` to the exact `videoMetadata` window, FPS, and content layers instead of uploading full raw MP4s.
 - **Tier model overrides**: `--tier-pro` / `--tier-flash` / `--tier-flash-lite` prepend catalog model IDs to `tieredModelIds` while keeping cloud fallbacks.
-- **Zero retention**: Pure Go stdlib; never logs or stores tokens or payloads.
+- **Zero retention**: Pure Go stdlib; never logs or stores tokens or payloads (opt-in `--trim-video` writes transient `.mp4` files in `os.TempDir()` for `ffmpeg` and deletes them immediately after transcoding).
 
 ## Installation
 
