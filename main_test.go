@@ -590,3 +590,45 @@ func TestDaemonTrimVideoAndTurnBudgetReuse(t *testing.T) {
 		t.Fatal("expected negative AGY_PROXY_OFFLOAD_TURN_BUDGET to clamp to 0 and reuse zero-budget daemon")
 	}
 }
+
+func TestDaemonDedupToolsReuseAndStatus(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	t.Cleanup(upstream.Close)
+
+	daemon, _ := startTestDaemonWithFakeAgy(t, upstream.URL, func(cfg *proxy.Config) {
+		cfg.DedupTools = true
+	})
+
+	var out, errBuf bytes.Buffer
+	if code := runMain([]string{"agy-proxy", "status", "--addr", daemon.Addr()}, &out, &errBuf); code != 0 {
+		t.Fatalf("status failed: %s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), "dedup_tools=true") || !strings.Contains(out.String(), "Tools Superseded:") {
+		t.Fatalf("expected dedup_tools=true and Tools Superseded in status output, got:\n%s", out.String())
+	}
+
+	prevReqs := daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_DEDUP_TOOLS", "true")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("matching dedup_tools env exec failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal <= prevReqs {
+		t.Fatal("expected matching AGY_PROXY_DEDUP_TOOLS to reuse daemon")
+	}
+
+	prevReqs = daemon.Stats().RequestsTotal
+	t.Setenv("AGY_PROXY_DEDUP_TOOLS", "false")
+	if code, _ := captureChildStdout(t, func() int {
+		return runMain([]string{"agy-proxy", "-p", "ping"}, &out, &errBuf)
+	}); code != 0 {
+		t.Fatalf("mismatched dedup_tools env exec failed (%d): %s", code, errBuf.String())
+	}
+	if daemon.Stats().RequestsTotal != prevReqs {
+		t.Fatal("expected mismatched AGY_PROXY_DEDUP_TOOLS to bypass daemon")
+	}
+}

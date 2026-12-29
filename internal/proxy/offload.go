@@ -135,29 +135,8 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 		return MediaProcessResult{Body: raw}
 	}
 
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil {
-		return MediaProcessResult{Body: raw}
-	}
-
-	// Support both Cloud Code v1internal envelope {"request":{"contents":[...]}}
-	// and direct Gemini API {"contents":[...]}.
-	var reqMap map[string]json.RawMessage
-	wrappedInRequest := false
-	if reqRaw, ok := top["request"]; ok && hasMediaNeedle(reqRaw) {
-		if err := json.Unmarshal(reqRaw, &reqMap); err == nil && reqMap["contents"] != nil {
-			wrappedInRequest = true
-		}
-	}
-	if !wrappedInRequest {
-		if top["contents"] == nil || !hasMediaNeedle(top["contents"]) {
-			return MediaProcessResult{Body: raw}
-		}
-		reqMap = top
-	}
-
-	var rawContents []json.RawMessage
-	if err := json.Unmarshal(reqMap["contents"], &rawContents); err != nil || len(rawContents) == 0 {
+	top, reqMap, rawContents, wrappedInRequest, ok := unwrapRequestEnvelope(raw, hasMediaNeedle)
+	if !ok {
 		return MediaProcessResult{Body: raw}
 	}
 
@@ -166,8 +145,7 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 	cachedFRs := map[partCoord][]parsedFuncResp{}
 	var locations []mediaLocation
 
-	currentTurn := -1
-	sawModelTurnResponse := false
+	turns := newTurnTracker()
 	for ci, cRaw := range rawContents {
 		var cMap map[string]json.RawMessage
 		if err := json.Unmarshal(cRaw, &cMap); err != nil {
@@ -180,7 +158,7 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 		hasMedia := hasMediaNeedle(cRaw)
 		hasFuncCall := isModelRole && hasFunctionCallNeedle(cRaw)
 		hasFuncResp := isModelRole && hasFunctionResponseNeedle(cRaw)
-		needPromptCheck := isUserRole && currentTurn >= 0 && sawModelTurnResponse
+		needPromptCheck := turns.needUserPromptCheck(isUserRole)
 
 		var parts []map[string]json.RawMessage
 		if hasMedia || hasFuncCall || hasFuncResp || needPromptCheck {
@@ -189,23 +167,7 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 			}
 		}
 
-		if isModelRole {
-			if (hasFuncCall && hasFunctionCallPart(parts)) ||
-				(hasFuncResp && hasFunctionResponsePart(parts) && !hasNonFunctionResponsePart(parts)) {
-				sawModelTurnResponse = false
-			} else {
-				sawModelTurnResponse = true
-			}
-		} else if isUserRole {
-			if currentTurn < 0 {
-				currentTurn = 0
-			} else if sawModelTurnResponse && hasNonFunctionResponsePart(parts) {
-				currentTurn++
-				sawModelTurnResponse = false
-			}
-		} else if currentTurn < 0 {
-			currentTurn = 0
-		}
+		turns.advance(isUserRole, isModelRole, hasFuncCall, hasFuncResp, parts)
 
 		if !hasMedia || len(parts) == 0 {
 			continue
@@ -223,7 +185,7 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 					mimeType:      mime,
 					b64Len:        b64Len,
 					origB64Len:    b64Len,
-					turnIdx:       currentTurn,
+					turnIdx:       turns.currentTurn,
 					partMap:       pm,
 					dataRaw:       dataRaw,
 					dataUnescaped: unescaped,
@@ -242,7 +204,7 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 								mimeType:      mime,
 								b64Len:        b64Len,
 								origB64Len:    b64Len,
-								turnIdx:       currentTurn,
+								turnIdx:       turns.currentTurn,
 								partMap:       fpm,
 								dataRaw:       dataRaw,
 								dataUnescaped: unescaped,
@@ -258,7 +220,7 @@ func ProcessMediaPayload(ctx context.Context, raw []byte, opts MediaProcessOptio
 		return MediaProcessResult{Body: raw}
 	}
 
-	totalTurns := currentTurn + 1
+	totalTurns := turns.totalTurns()
 	activeStartTurn := max(totalTurns-opts.OffloadKeepTurns, 0)
 	lastContentIdx := len(rawContents) - 1
 
@@ -745,6 +707,66 @@ func parseMediaFunctionResponses(pm map[string]json.RawMessage) []parsedFuncResp
 		out = append(out, parsedFuncResp{key: frKey, frMap: frMap, frParts: frParts})
 	}
 	return out
+}
+
+type turnTracker struct {
+	currentTurn          int
+	sawModelTurnResponse bool
+}
+
+func newTurnTracker() turnTracker {
+	return turnTracker{currentTurn: -1}
+}
+
+func (t *turnTracker) needUserPromptCheck(isUserRole bool) bool {
+	return isUserRole && t.currentTurn >= 0 && t.sawModelTurnResponse
+}
+
+func (t *turnTracker) advance(isUserRole, isModelRole, hasFuncCall, hasFuncResp bool, parts []map[string]json.RawMessage) {
+	if isModelRole {
+		if (hasFuncCall && hasFunctionCallPart(parts)) ||
+			(hasFuncResp && hasFunctionResponsePart(parts) && !hasNonFunctionResponsePart(parts)) {
+			t.sawModelTurnResponse = false
+		} else {
+			t.sawModelTurnResponse = true
+		}
+	} else if isUserRole {
+		if t.currentTurn < 0 {
+			t.currentTurn = 0
+		} else if t.sawModelTurnResponse && hasNonFunctionResponsePart(parts) {
+			t.currentTurn++
+			t.sawModelTurnResponse = false
+		}
+	} else if t.currentTurn < 0 {
+		t.currentTurn = 0
+	}
+}
+
+func (t *turnTracker) totalTurns() int {
+	return t.currentTurn + 1
+}
+
+// unwrapRequestEnvelope extracts contents from either a Cloud Code v1internal
+// {"request":{"contents":[...]}} envelope or a direct Gemini API {"contents":[...]}.
+func unwrapRequestEnvelope(raw []byte, matchNeedle func([]byte) bool) (top, reqMap map[string]json.RawMessage, rawContents []json.RawMessage, wrappedInRequest bool, ok bool) {
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, nil, nil, false, false
+	}
+	if reqRaw, hasReq := top["request"]; hasReq && matchNeedle(reqRaw) {
+		if err := json.Unmarshal(reqRaw, &reqMap); err == nil && reqMap["contents"] != nil {
+			wrappedInRequest = true
+		}
+	}
+	if !wrappedInRequest {
+		if top["contents"] == nil || !matchNeedle(top["contents"]) {
+			return nil, nil, nil, false, false
+		}
+		reqMap = top
+	}
+	if err := json.Unmarshal(reqMap["contents"], &rawContents); err != nil || len(rawContents) == 0 {
+		return nil, nil, nil, false, false
+	}
+	return top, reqMap, rawContents, wrappedInRequest, true
 }
 
 func hasMediaNeedle(b []byte) bool {

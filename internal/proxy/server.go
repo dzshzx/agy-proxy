@@ -53,6 +53,7 @@ type Snapshot struct {
 	OffloadMedia            bool          `json:"offload_media"`
 	OffloadKeepTurns        int           `json:"offload_keep_turns"`
 	OffloadTurnBudget       int           `json:"offload_turn_budget,omitempty"`
+	DedupTools              bool          `json:"dedup_tools,omitempty"`
 	TrimVideo               bool          `json:"trim_video,omitempty"`
 	ResponseHeaderTimeoutMs int64         `json:"response_header_timeout_ms,omitempty"`
 	SSEIdleTimeoutMs        int64         `json:"sse_idle_timeout_ms,omitempty"`
@@ -67,6 +68,9 @@ type Snapshot struct {
 	MediaOffloadItems       uint64        `json:"media_offload_items"`
 	MediaDedupItems         uint64        `json:"media_dedup_items,omitempty"`
 	SavedOffloadBytes       uint64        `json:"saved_offload_bytes"`
+	ToolDedupRequests       uint64        `json:"tool_dedup_requests,omitempty"`
+	ToolDedupItems          uint64        `json:"tool_dedup_items,omitempty"`
+	SavedToolDedupBytes     uint64        `json:"saved_tool_dedup_bytes,omitempty"`
 	VideoTrimRequests       uint64        `json:"video_trim_requests,omitempty"`
 	VideoTrimItems          uint64        `json:"video_trim_items,omitempty"`
 	VideoTrimCacheHits      uint64        `json:"video_trim_cache_hits,omitempty"`
@@ -88,6 +92,9 @@ type serverStats struct {
 	offloadItems           atomic.Uint64
 	offloadDedupItems      atomic.Uint64
 	offloadSavedBytes      atomic.Uint64
+	toolDedupRequests      atomic.Uint64
+	toolDedupItems         atomic.Uint64
+	toolDedupSavedBytes    atomic.Uint64
 	videoTrimRequests      atomic.Uint64
 	videoTrimItems         atomic.Uint64
 	videoTrimCacheHits     atomic.Uint64
@@ -313,6 +320,7 @@ func (s *Server) Stats() Snapshot {
 		OffloadMedia:            s.cfg.OffloadMedia,
 		OffloadKeepTurns:        s.cfg.OffloadKeepTurns,
 		OffloadTurnBudget:       s.cfg.OffloadTurnBudget,
+		DedupTools:              s.cfg.DedupTools,
 		TrimVideo:               s.cfg.TrimVideo,
 		ResponseHeaderTimeoutMs: s.cfg.ResponseHeaderTimeout.Milliseconds(),
 		SSEIdleTimeoutMs:        s.cfg.SSEIdleTimeout.Milliseconds(),
@@ -327,6 +335,9 @@ func (s *Server) Stats() Snapshot {
 		MediaOffloadItems:       s.stats.offloadItems.Load(),
 		MediaDedupItems:         s.stats.offloadDedupItems.Load(),
 		SavedOffloadBytes:       s.stats.offloadSavedBytes.Load(),
+		ToolDedupRequests:       s.stats.toolDedupRequests.Load(),
+		ToolDedupItems:          s.stats.toolDedupItems.Load(),
+		SavedToolDedupBytes:     s.stats.toolDedupSavedBytes.Load(),
 		VideoTrimRequests:       s.stats.videoTrimRequests.Load(),
 		VideoTrimItems:          s.stats.videoTrimItems.Load(),
 		VideoTrimCacheHits:      s.stats.videoTrimCacheHits.Load(),
@@ -427,7 +438,7 @@ func (s *Server) handleCloudCodeReverseProxy(w http.ResponseWriter, r *http.Requ
 	contentLen := r.ContentLength
 	eligiblePayload := isCompressibleMethod(r.Method) && srcBody != nil && srcBody != http.NoBody && contentLen != 0 && r.Header.Get("Content-Encoding") == ""
 
-	if (s.cfg.OffloadMedia || s.cfg.TrimVideo) && eligiblePayload && IsInferenceGeneratePath(r.URL.Path) {
+	if (s.cfg.OffloadMedia || s.cfg.TrimVideo || s.cfg.DedupTools) && eligiblePayload && IsInferenceGeneratePath(r.URL.Path) {
 		var rerr error
 		srcBody, contentLen, rerr = s.tryOffloadRequestBody(w, r)
 		if rerr != nil {
@@ -712,35 +723,54 @@ func (s *Server) tryOffloadRequestBody(w http.ResponseWriter, r *http.Request) (
 	}
 	_ = r.Body.Close()
 
-	res := ProcessMediaPayload(r.Context(), raw, MediaProcessOptions{
-		OffloadMedia:      s.cfg.OffloadMedia,
-		OffloadKeepTurns:  s.cfg.OffloadKeepTurns,
-		OffloadMinBytes:   s.cfg.OffloadMinBytes,
-		OffloadTurnBudget: s.cfg.OffloadTurnBudget,
-		TrimVideo:         s.cfg.TrimVideo,
-		VideoTrimMinBytes: s.cfg.VideoTrimMinBytes,
-	}, s.videoTrimmer)
-	if res.OffloadedItems > 0 {
-		s.stats.offloadRequests.Add(1)
-		s.stats.offloadItems.Add(uint64(res.OffloadedItems))
-		if res.DedupItems > 0 {
-			s.stats.offloadDedupItems.Add(uint64(res.DedupItems))
+	body := raw
+	if s.cfg.OffloadMedia || s.cfg.TrimVideo {
+		res := ProcessMediaPayload(r.Context(), body, MediaProcessOptions{
+			OffloadMedia:      s.cfg.OffloadMedia,
+			OffloadKeepTurns:  s.cfg.OffloadKeepTurns,
+			OffloadMinBytes:   s.cfg.OffloadMinBytes,
+			OffloadTurnBudget: s.cfg.OffloadTurnBudget,
+			TrimVideo:         s.cfg.TrimVideo,
+			VideoTrimMinBytes: s.cfg.VideoTrimMinBytes,
+		}, s.videoTrimmer)
+		if res.OffloadedItems > 0 {
+			s.stats.offloadRequests.Add(1)
+			s.stats.offloadItems.Add(uint64(res.OffloadedItems))
+			if res.DedupItems > 0 {
+				s.stats.offloadDedupItems.Add(uint64(res.DedupItems))
+			}
+			if res.SavedOffload > 0 {
+				s.stats.offloadSavedBytes.Add(uint64(res.SavedOffload))
+			}
 		}
-		if res.SavedOffload > 0 {
-			s.stats.offloadSavedBytes.Add(uint64(res.SavedOffload))
+		if res.TrimmedItems > 0 {
+			s.stats.videoTrimRequests.Add(1)
+			s.stats.videoTrimItems.Add(uint64(res.TrimmedItems))
+			if res.SavedTrim > 0 {
+				s.stats.videoTrimSavedBytes.Add(uint64(res.SavedTrim))
+			}
 		}
-	}
-	if res.TrimmedItems > 0 {
-		s.stats.videoTrimRequests.Add(1)
-		s.stats.videoTrimItems.Add(uint64(res.TrimmedItems))
-		if res.SavedTrim > 0 {
-			s.stats.videoTrimSavedBytes.Add(uint64(res.SavedTrim))
+		if res.TrimCacheHits > 0 {
+			s.stats.videoTrimCacheHits.Add(uint64(res.TrimCacheHits))
 		}
+		body = res.Body
 	}
-	if res.TrimCacheHits > 0 {
-		s.stats.videoTrimCacheHits.Add(uint64(res.TrimCacheHits))
+	if s.cfg.DedupTools {
+		tdRes := DedupSupersededTools(body, ToolDedupOptions{
+			KeepTurns:     s.cfg.OffloadKeepTurns,
+			MinBytes:      DefaultDedupToolMinBytes,
+			MinSavedBytes: DefaultDedupToolMinSavedBytes,
+		})
+		if tdRes.SupersededItems > 0 {
+			s.stats.toolDedupRequests.Add(1)
+			s.stats.toolDedupItems.Add(uint64(tdRes.SupersededItems))
+			if tdRes.SavedBytes > 0 {
+				s.stats.toolDedupSavedBytes.Add(uint64(tdRes.SavedBytes))
+			}
+		}
+		body = tdRes.Body
 	}
-	return io.NopCloser(bytes.NewReader(res.Body)), int64(len(res.Body)), nil
+	return io.NopCloser(bytes.NewReader(body)), int64(len(body)), nil
 }
 
 func (s *Server) isPathGzipUnsupported(path string) bool {

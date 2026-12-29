@@ -43,6 +43,7 @@ type Config struct {
 	OffloadMinBytes       int
 	OffloadTurnBudget     int
 	OffloadMaxBody        int
+	DedupTools            bool
 	TrimVideo             bool
 	VideoTrimMinBytes     int
 	FFmpegBin             string
@@ -67,6 +68,7 @@ func DefaultConfig() Config {
 		OffloadMinBytes:   DefaultOffloadMinBytes,
 		OffloadTurnBudget: DefaultOffloadTurnBudget,
 		OffloadMaxBody:    DefaultOffloadMaxBody,
+		DedupTools:        false,
 		TrimVideo:         false,
 		VideoTrimMinBytes: DefaultVideoTrimMinBytes,
 		FFmpegBin:         DefaultFFmpegBin,
