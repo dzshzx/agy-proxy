@@ -411,6 +411,54 @@ func TestDedupSupersededTools_BreakevenGateAndSuffixSelection(t *testing.T) {
 	}
 }
 
+func TestDedupSupersededTools_TruncatedReadDoesNotOverclaimAndMultiTurnPrefixStability(t *testing.T) {
+	truncPayload := map[string]any{
+		"contents": []any{
+			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "t0"}}},
+			map[string]any{"role": "model", "parts": []any{callPart("functionCall", "1", "read_file", map[string]any{"Path": "/repo/big.go", "StartLine": 1, "EndLine": 200})}},
+			map[string]any{"role": "user", "parts": []any{respPart("functionResponse", "1", "read_file", map[string]any{"output": readFileWithHeader(1, 200, 1000, 16000)})}},
+			map[string]any{"role": "model", "parts": []any{map[string]any{"text": "ok"}}},
+			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "t1"}}},
+			map[string]any{"role": "model", "parts": []any{callPart("functionCall", "2", "read_file", map[string]any{"Path": "/repo/big.go", "StartLine": 1, "EndLine": 500})}},
+			map[string]any{"role": "user", "parts": []any{respPart("functionResponse", "2", "read_file", map[string]any{"output": makeTextBody("Partial read (lines 1-500 of 1000). Showing bytes 0-46080\n", 10000)})}},
+		},
+	}
+	if res := proxy.DedupSupersededTools(mustMarshalJSON(t, truncPayload), testOpts()); res.Rewritten {
+		t.Fatal("byte-truncated Partial read response must NOT fall back to StartLine..EndLine and supersede earlier complete read")
+	}
+
+	baseTurns := []any{
+		map[string]any{"role": "user", "parts": []any{map[string]any{"text": "t0"}}},
+		map[string]any{"role": "model", "parts": []any{callPart("functionCall", "1", "read_file", map[string]any{"Path": "/repo/stable.go"})}},
+		map[string]any{"role": "user", "parts": []any{respPart("functionResponse", "1", "read_file", map[string]any{"output": readFileWithHeader(1, 100, 100, 16000)})}},
+		map[string]any{"role": "model", "parts": []any{map[string]any{"text": "ok"}}},
+		map[string]any{"role": "user", "parts": []any{map[string]any{"text": "t1"}}},
+		map[string]any{"role": "model", "parts": []any{callPart("functionCall", "2", "edit_file", map[string]any{"Path": "/repo/stable.go"})}},
+		map[string]any{"role": "user", "parts": []any{respPart("functionResponse", "2", "edit_file", map[string]any{"output": "ok"})}},
+	}
+	res1 := proxy.DedupSupersededTools(mustMarshalJSON(t, map[string]any{"contents": baseTurns}), testOpts())
+	if !res1.Rewritten || res1.SupersededItems != 1 {
+		t.Fatalf("expected turn 1 rewrite, got %+v", res1)
+	}
+	prefixTurn1 := extractContents(t, res1.Body, false)[:7]
+
+	growing := append([]any{}, baseTurns...)
+	for round := 2; round <= 4; round++ {
+		growing = append(growing,
+			map[string]any{"role": "model", "parts": []any{map[string]any{"text": makeTextBody("later conversation filler ", 30000)}}},
+			map[string]any{"role": "user", "parts": []any{map[string]any{"text": fmt.Sprintf("turn %d", round)}}},
+		)
+		resN := proxy.DedupSupersededTools(mustMarshalJSON(t, map[string]any{"contents": growing}), testOpts())
+		if !resN.Rewritten || resN.SupersededItems != 1 {
+			t.Fatalf("turn %d flipped rewrite decision (double cache bust): %+v", round, resN)
+		}
+		prefixTurnN := extractContents(t, resN.Body, false)[:7]
+		if !bytes.Equal(mustMarshalJSON(t, prefixTurn1), mustMarshalJSON(t, prefixTurnN)) {
+			t.Fatalf("turn %d prefix diverged from turn 1", round)
+		}
+	}
+}
+
 func TestDedupSupersededTools_StructuralPreservationAndEnvelopes(t *testing.T) {
 	payload := map[string]any{
 		"model": "gemini-test",

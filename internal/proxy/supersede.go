@@ -60,26 +60,28 @@ type lineRange struct {
 }
 
 type readEvent struct {
-	turnIdx int
-	rng     lineRange
+	contentIdx int
+	turnIdx    int
+	rng        lineRange
 }
 
 type readCandidate struct {
-	contentIdx  int
-	partIdx     int
-	turnIdx     int
-	frKey       string
-	frMap       map[string]json.RawMessage
-	respMap     map[string]json.RawMessage
-	textKey     string
-	normPath    string
-	rng         lineRange
-	origTextLen int
-	origRawLen  int
-	placeholder string
-	savedBytes  int64
-	byRead      bool
-	byWrite     bool
+	contentIdx     int
+	partIdx        int
+	turnIdx        int
+	frKey          string
+	frMap          map[string]json.RawMessage
+	respMap        map[string]json.RawMessage
+	textKey        string
+	normPath       string
+	rng            lineRange
+	origTextLen    int
+	origRawLen     int
+	placeholder    string
+	savedBytes     int64
+	firstTriggerCI int
+	byRead         bool
+	byWrite        bool
 }
 
 // DedupSupersededTools deterministically replaces historical read_file responses
@@ -112,7 +114,7 @@ func DedupSupersededTools(raw []byte, opts ToolDedupOptions) ToolDedupResult {
 	callsByID := map[string]*toolCallRecord{}
 	callsByName := map[string][]*toolCallRecord{}
 	readsByPath := map[string][]readEvent{}
-	latestWriteTurn := map[string]int{}
+	writesByPath := map[string][]readEvent{}
 	var candidates []readCandidate
 
 	turns := newTurnTracker()
@@ -177,9 +179,10 @@ func DedupSupersededTools(raw []byte, opts ToolDedupOptions) ToolDedupResult {
 
 			if _, isWrite := writeToolNames[toolName]; isWrite {
 				for _, p := range extractWritePaths(toolName, call.args) {
-					if prev, exists := latestWriteTurn[p]; !exists || turns.currentTurn > prev {
-						latestWriteTurn[p] = turns.currentTurn
-					}
+					writesByPath[p] = append(writesByPath[p], readEvent{
+						contentIdx: ci,
+						turnIdx:    turns.currentTurn,
+					})
 				}
 				continue
 			}
@@ -198,8 +201,9 @@ func DedupSupersededTools(raw []byte, opts ToolDedupOptions) ToolDedupResult {
 			rng := extractReadRange(text, call.args)
 			if rng.valid {
 				readsByPath[normPath] = append(readsByPath[normPath], readEvent{
-					turnIdx: turns.currentTurn,
-					rng:     rng,
+					contentIdx: ci,
+					turnIdx:    turns.currentTurn,
+					rng:        rng,
 				})
 			}
 			if len(text) < minBytes {
@@ -232,20 +236,31 @@ func DedupSupersededTools(raw []byte, opts ToolDedupOptions) ToolDedupResult {
 		if c.turnIdx >= activeStartTurn {
 			continue
 		}
-		if wt, ok := latestWriteTurn[c.normPath]; ok && wt > c.turnIdx {
-			c.byWrite = true
+		firstTrigger := -1
+		for _, wr := range writesByPath[c.normPath] {
+			if wr.turnIdx > c.turnIdx {
+				c.byWrite = true
+				if firstTrigger < 0 || wr.contentIdx < firstTrigger {
+					firstTrigger = wr.contentIdx
+				}
+				break
+			}
 		}
 		if c.rng.valid {
 			for _, rd := range readsByPath[c.normPath] {
 				if rd.turnIdx > c.turnIdx && rd.rng.start <= c.rng.start && rd.rng.end >= c.rng.end {
 					c.byRead = true
+					if firstTrigger < 0 || rd.contentIdx < firstTrigger {
+						firstTrigger = rd.contentIdx
+					}
 					break
 				}
 			}
 		}
-		if !c.byRead && !c.byWrite {
+		if !c.byRead && !c.byWrite || firstTrigger < 0 {
 			continue
 		}
+		c.firstTriggerCI = firstTrigger
 		if c.rng.valid {
 			c.placeholder = fmt.Sprintf("[Superseded read_file (%s, lines %d-%d, %d bytes) - newer read/edit in later turn; re-read if needed]",
 				c.normPath, c.rng.start, c.rng.end, c.origTextLen)
@@ -264,21 +279,20 @@ func DedupSupersededTools(raw []byte, opts ToolDedupOptions) ToolDedupResult {
 		return ToolDedupResult{Body: raw}
 	}
 
-	chosenStartCI, ok := selectProfitableSuffix(rawContents, eligible, int64(minSaved))
-	if !ok {
-		return ToolDedupResult{Body: raw}
-	}
-
+	committed := selectProfitableMonotonic(rawContents, eligible, int64(minSaved))
 	dirtyContents := map[int]bool{}
 	byCoord := map[partCoord]readCandidate{}
 	superseded := 0
-	for _, c := range eligible {
-		if c.contentIdx < chosenStartCI {
+	for i, c := range eligible {
+		if !committed[i] {
 			continue
 		}
 		dirtyContents[c.contentIdx] = true
 		byCoord[partCoord{ci: c.contentIdx, pi: c.partIdx}] = c
 		superseded++
+	}
+	if superseded == 0 {
+		return ToolDedupResult{Body: raw}
 	}
 
 	outContents := make([]any, len(rawContents))
@@ -354,36 +368,57 @@ func DedupSupersededTools(raw []byte, opts ToolDedupOptions) ToolDedupResult {
 	}
 }
 
-func selectProfitableSuffix(rawContents []json.RawMessage, eligible []readCandidate, minSaved int64) (int, bool) {
-	suffixRaw := make([]int64, len(rawContents))
-	var acc int64
-	for i := len(rawContents) - 1; i >= 0; i-- {
-		acc += int64(len(rawContents[i]))
-		suffixRaw[i] = acc
+func selectProfitableMonotonic(rawContents []json.RawMessage, eligible []readCandidate, minSaved int64) []bool {
+	prefixRaw := make([]int64, len(rawContents)+1)
+	for i, cRaw := range rawContents {
+		prefixRaw[i+1] = prefixRaw[i] + int64(len(cRaw))
 	}
 
-	uniqueCIs := make([]int, 0, len(eligible))
+	checkpoints := make([]int, 0, len(eligible))
 	for _, c := range eligible {
-		if len(uniqueCIs) == 0 || uniqueCIs[len(uniqueCIs)-1] != c.contentIdx {
-			uniqueCIs = append(uniqueCIs, c.contentIdx)
-		}
+		checkpoints = append(checkpoints, c.firstTriggerCI)
 	}
-	slices.Sort(uniqueCIs)
-	uniqueCIs = slices.Compact(uniqueCIs)
+	slices.Sort(checkpoints)
+	checkpoints = slices.Compact(checkpoints)
 
-	for _, startCI := range uniqueCIs {
-		var saved int64
-		for _, c := range eligible {
-			if c.contentIdx >= startCI {
-				saved += c.savedBytes
+	committed := make([]bool, len(eligible))
+	for _, cp := range checkpoints {
+		uniqueStarts := make([]int, 0, len(eligible))
+		for i, c := range eligible {
+			if !committed[i] && c.firstTriggerCI <= cp {
+				uniqueStarts = append(uniqueStarts, c.contentIdx)
 			}
 		}
-		tail := suffixRaw[startCI]
-		if saved >= minSaved && tail >= saved && saved*cacheReadSavingsWeight > (tail-saved)*cacheWritePremiumRatePercent {
-			return startCI, true
+		if len(uniqueStarts) == 0 {
+			continue
+		}
+		slices.Sort(uniqueStarts)
+		uniqueStarts = slices.Compact(uniqueStarts)
+
+		for _, startCI := range uniqueStarts {
+			var saved, alreadySaved int64
+			for i, c := range eligible {
+				if c.contentIdx < startCI || c.contentIdx > cp {
+					continue
+				}
+				if committed[i] {
+					alreadySaved += c.savedBytes
+				} else if c.firstTriggerCI <= cp {
+					saved += c.savedBytes
+				}
+			}
+			tail := (prefixRaw[cp+1] - prefixRaw[startCI]) - alreadySaved
+			if saved >= minSaved && tail >= saved && saved*cacheReadSavingsWeight > (tail-saved)*cacheWritePremiumRatePercent {
+				for i, c := range eligible {
+					if !committed[i] && c.contentIdx >= startCI && c.firstTriggerCI <= cp {
+						committed[i] = true
+					}
+				}
+				break
+			}
 		}
 	}
-	return 0, false
+	return committed
 }
 
 func parseToolCall(fcRaw json.RawMessage) (*toolCallRecord, bool) {
@@ -522,6 +557,12 @@ func extractReadRange(text string, args map[string]json.RawMessage) lineRange {
 		if errA == nil && errB == nil && errN == nil && a > 0 && a <= b && b <= n {
 			return lineRange{start: a, end: b, valid: true}
 		}
+		return lineRange{}
+	}
+	lowFirst := strings.ToLower(firstLine)
+	if strings.HasPrefix(lowFirst, "partial read") ||
+		strings.HasPrefix(lowFirst, "showing lines ") ||
+		strings.Contains(lowFirst, "truncated") {
 		return lineRange{}
 	}
 	start, hasStart := lookupIntArg(args, "StartLine", "startLine")
