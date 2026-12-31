@@ -26,7 +26,7 @@ Back to [README](../README.md) · See also [Configuration & CLI Reference](confi
 
 ## Historical multimodal `inlineData` offloading & video trimming
 
-Related upstream issues: [antigravity-cli#1298](https://github.com/google-antigravity/antigravity-cli/issues/1298), [#2510](https://github.com/google-antigravity/antigravity-cli/issues/2510), [#2581](https://github.com/google-antigravity/antigravity-cli/issues/2581).
+Related upstream issues: [antigravity-cli#1298](https://github.com/google-antigravity/antigravity-cli/issues/1298), [#2510](https://github.com/google-antigravity/antigravity-cli/issues/2510), [#2803](https://github.com/google-antigravity/antigravity-cli/issues/2803).
 
 While `agy 1.5.32+` degrades older inline media to text descriptors once a single request exceeds the encoded media cap (`24 MiB` on `1.5.32–1.6.1`; raised to **`64 MiB` encoded / `48 MiB` raw** for personal Google Accounts in `1.6.2+`), incompressible video, audio, and image payloads below that cap are still re-uploaded on every stateless tool turn. In addition, `read_file` with `VideoOptions` inlines the entire untrimmed `.mp4` on every time-slice read without local trimming or deduplication.
 
